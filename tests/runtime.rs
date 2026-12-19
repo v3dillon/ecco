@@ -1,5 +1,6 @@
-//! End to end through the binary: a relay reporting to an operator endpoint,
-//! and a dispatcher answering trusted requests with a local handler.
+//! End to end through the binary: relay reporting, signed `ecco call`, and
+//! dispatcher execution, retries, encryption, and failure notices.
+
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -13,10 +14,33 @@ use std::{
 };
 
 const ECCO: &str = env!("CARGO_BIN_EXE_ecco");
-// The binary's wire constants, shared so this test never spells a version out.
 #[path = "../src/wire.rs"]
 #[allow(dead_code)]
 mod wire;
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ecco-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct Relay(Child);
 impl Drop for Relay {
@@ -26,12 +50,76 @@ impl Drop for Relay {
     }
 }
 
+struct TestRelay {
+    _root: TempDir,
+    _child: Relay,
+    url: String,
+    authority: String,
+    alice: PathBuf,
+    bob: PathBuf,
+    alice_addr: String,
+    bob_addr: String,
+}
+
+impl TestRelay {
+    fn start(tag: &str, reporting_url: Option<&str>) -> Self {
+        let root = TempDir::new(tag);
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cmd = Command::new(ECCO);
+        cmd.args(["relay", "--port", &port.to_string(), "--signed", "--data"])
+            .arg(root.join("relay"))
+            .env_remove("HOME")
+            .env_remove("ECCO_HOME")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(url) = reporting_url {
+            cmd.env("ECCO_REPORTING_URL", url);
+        }
+        let child = Relay(cmd.spawn().unwrap());
+        wait_until("relay", || TcpStream::connect(("127.0.0.1", port)).is_ok());
+
+        let url = format!("http://localhost:{port}");
+        let authority = format!("localhost:{port}");
+        let alice = root.join("alice");
+        let bob = root.join("bob");
+        for (home, name) in [(&alice, "alice"), (&bob, "bob")] {
+            ecco(home, &[], &["init", "--name", name, "--relay", &url]).unwrap();
+        }
+        Self {
+            _root: root,
+            _child: child,
+            url,
+            alice_addr: format!("alice@{authority}"),
+            bob_addr: format!("bob@{authority}"),
+            authority,
+            alice,
+            bob,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        &self._root
+    }
+}
+
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn header(request: &tiny_http::Request, name: &str) -> Option<String> {
+    request
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().to_string())
 }
 
 fn ecco(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Result<String, String> {
@@ -58,10 +146,8 @@ fn thread(home: &Path, about: &str) -> Vec<Value> {
     log["messages"].as_array().unwrap().clone()
 }
 
-/// What the collector saw, shared with the test thread.
 type Seen<T> = Arc<Mutex<Vec<T>>>;
 
-/// The operator's endpoint: records each event and the key that signed it, and acknowledges by digest.
 fn collector() -> (String, Seen<Value>, Seen<String>) {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}/collector", server.server_addr());
@@ -70,22 +156,17 @@ fn collector() -> (String, Seen<Value>, Seen<String>) {
     let (seen, signers) = (Arc::clone(&events), Arc::clone(&keys));
     std::thread::spawn(move || {
         while let Ok(mut request) = server.recv() {
-            // Anything else on this loopback port (a local port prober, say) is not the relay.
             if request.method().as_str() != "POST" || request.url() != "/collector" {
                 let _ = request.respond(tiny_http::Response::empty(404));
                 continue;
             }
             let mut body = String::new();
             request.as_reader().read_to_string(&mut body).unwrap();
-            let header = |name: &str| {
-                request
-                    .headers()
-                    .iter()
-                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                    .map(|h| h.value.as_str().to_string())
-            };
-            assert!(header("x-ecco-sig").is_some());
-            signers.lock().unwrap().push(header("x-ecco-key").unwrap());
+            assert!(header(&request, wire::HEADER_SIG).is_some());
+            signers
+                .lock()
+                .unwrap()
+                .push(header(&request, wire::HEADER_KEY).unwrap());
             seen.lock()
                 .unwrap()
                 .push(serde_json::from_str(&body).unwrap());
@@ -103,15 +184,16 @@ fn handler(dir: &Path, calls: &Path) -> PathBuf {
     fs::write(
         &path,
         format!(
-            r#"#!/bin/sh
-set -e
-input=$(cat)
-case "$input" in *'"schema":"{dispatch}"'*) ;; *) echo "bad input: $input" >&2; exit 1;; esac
-[ "$WORKER_TEST_SETTING" = configured ] || {{ echo "missing env" >&2; exit 1; }}
-[ -z "$UNRELATED_SECRET" ] || {{ echo "leaked env" >&2; exit 1; }}
-# One mark per run: the number of earlier messages the dispatcher passed along.
-printf '%s' "$(printf '%s' "$input" | jq '.thread | length')" >> {calls}
-printf '%s' '{{"kind":"finding","text":"pong","follow_up":"one clarification"}}'
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+payload = json.load(sys.stdin)
+assert payload["schema"] == "{dispatch}", f"bad schema: {{payload}}"
+assert os.environ.get("WORKER_TEST_SETTING") == "configured", "missing env"
+assert "UNRELATED_SECRET" not in os.environ, "leaked env"
+with open("{calls}", "a") as f:
+    f.write(str(len(payload["thread"])))
+print(json.dumps({{"kind": "finding", "text": "pong", "follow_up": "one clarification"}}))
 "#,
             calls = calls.display(),
             dispatch = wire::DISPATCH,
@@ -123,36 +205,10 @@ printf '%s' '{{"kind":"finding","text":"pong","follow_up":"one clarification"}}'
 }
 
 #[test]
-fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() {
-    let root = std::env::temp_dir().join(format!("ecco-runtime-{}", rand::random::<u64>()));
-    fs::create_dir_all(&root).unwrap();
+fn init_call_and_relay_reporting_work_end_to_end() {
     let (url, events, keys) = collector();
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let _relay = Relay(
-        Command::new(ECCO)
-            .args(["relay", "--port", &port.to_string(), "--signed", "--data"])
-            .arg(root.join("relay"))
-            // A relay with --data needs no identity home (service units often have no HOME).
-            .env_remove("HOME")
-            .env_remove("ECCO_HOME")
-            .env("ECCO_REPORTING_URL", &url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    wait_until("relay", || TcpStream::connect(("127.0.0.1", port)).is_ok());
-    let relay = format!("http://localhost:{port}");
-    let authority = format!("localhost:{port}");
-    let (alice, bob) = (root.join("alice"), root.join("bob"));
-    for (home, name) in [(&alice, "alice"), (&bob, "bob")] {
-        ecco(home, &[], &["init", "--name", name, "--relay", &relay]).unwrap();
-    }
-    // Without --home, ECCO_HOME, or HOME, an identity command fails with a message, not a panic.
+    let env = TestRelay::start("runtime-call", Some(&url));
+
     let no_home = Command::new(ECCO)
         .arg("status")
         .env_clear()
@@ -160,17 +216,15 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
         .unwrap();
     assert!(!no_home.status.success());
     assert!(String::from_utf8_lossy(&no_home.stderr).contains("set --home, ECCO_HOME, or HOME"));
-    let before = fs::read(alice.join("identity.json")).unwrap();
-    ecco(&alice, &[], &["init"]).unwrap();
-    assert_eq!(fs::read(alice.join("identity.json")).unwrap(), before);
-    let bob_addr = format!("bob@{authority}");
-    let alice_addr = format!("alice@{authority}");
 
-    // `ecco call`: a signed POST any service can verify with the agent key the relay publishes for the address.
+    let before = fs::read(env.alice.join("identity.json")).unwrap();
+    ecco(&env.alice, &[], &["init"]).unwrap();
+    assert_eq!(fs::read(env.alice.join("identity.json")).unwrap(), before);
+
     let hook = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let hook_url = format!("http://{}/hook", hook.server_addr());
     let profile: Value = serde_json::from_str(
-        &ureq::get(&format!("{relay}/addr/alice"))
+        &ureq::get(&format!("{}/addr/alice", env.url))
             .call()
             .unwrap()
             .into_string()
@@ -185,27 +239,24 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
             .unwrap();
         ed25519_dalek::VerifyingKey::from_bytes(&bytes).unwrap()
     };
-    let expected_addr = alice_addr.clone();
+    let expected_addr = env.alice_addr.clone();
     let hook_thread = std::thread::spawn(move || {
         use ed25519_dalek::Verifier;
         let mut request = hook
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .expect("call");
-        let header = |name: &str| {
-            request
-                .headers()
-                .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                .map(|h| h.value.as_str().to_string())
+        assert_eq!(header(&request, wire::HEADER_ADDR).unwrap(), expected_addr);
+        let ts: u64 = header(&request, wire::HEADER_TS).unwrap().parse().unwrap();
+        let sig: [u8; 64] = hex::decode(
+            header(&request, wire::HEADER_SIG)
                 .unwrap()
-        };
-        assert_eq!(header("x-ecco-addr"), expected_addr);
-        let ts: u64 = header("x-ecco-ts").parse().unwrap();
-        let sig: [u8; 64] = hex::decode(header("x-ecco-sig").strip_prefix("ed25519:").unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
+                .strip_prefix("ed25519:")
+                .unwrap(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
         let mut body = String::new();
         request.as_reader().read_to_string(&mut body).unwrap();
         let message = format!(
@@ -225,7 +276,7 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
     });
     let mut child = Command::new(ECCO)
         .arg("--home")
-        .arg(&alice)
+        .arg(&env.alice)
         .args(["call", &hook_url])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -251,20 +302,18 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
         hook_thread.join().unwrap(),
         r#"{"agent":"x","transcript":"y"}"#
     );
-    // A bare path needs a service the relay advertises; this relay has none.
-    assert!(ecco(&alice, &[], &["call", "/hook"])
+    assert!(ecco(&env.alice, &[], &["call", "/hook"])
         .unwrap_err()
         .contains("advertises no service"));
 
-    // Every stored envelope reaches the endpoint once, whoever reads it.
     let request: Value = serde_json::from_str(
         &ecco(
-            &bob,
+            &env.bob,
             &[],
             &[
                 "send",
                 "--to",
-                &alice_addr,
+                &env.alice_addr,
                 "--about",
                 "smoke",
                 "--kind",
@@ -284,9 +333,8 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
             .count()
     };
     wait_until("report", || reported(request["id"].as_str().unwrap()) == 1);
-    // The reporting key is the one the relay publishes, so a service can verify the signature.
     let metadata: Value = serde_json::from_str(
-        &ureq::get(&format!("{relay}/.well-known/ecco"))
+        &ureq::get(&format!("{}/.well-known/ecco", env.url))
             .call()
             .unwrap()
             .into_string()
@@ -297,23 +345,68 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
         keys.lock().unwrap()[0],
         metadata["relay_key"].as_str().unwrap()
     );
+    // Repeated reads must never emit duplicate activity reports.
     for _ in 0..3 {
-        ecco(&alice, &[], &["log", "smoke", "--json"]).unwrap();
+        ecco(&env.alice, &[], &["log", "smoke", "--json"]).unwrap();
     }
-    std::thread::sleep(Duration::from_millis(500));
+    let follow: Value = serde_json::from_str(
+        &ecco(
+            &env.bob,
+            &[],
+            &[
+                "send",
+                "--to",
+                &env.alice_addr,
+                "--about",
+                "smoke",
+                "--kind",
+                "note",
+                "second",
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    wait_until("second report", || {
+        reported(follow["id"].as_str().unwrap()) == 1
+    });
     assert_eq!(reported(request["id"].as_str().unwrap()), 1);
     let event = events.lock().unwrap()[0].clone();
     assert_eq!(event["schema"], wire::ACTIVITY);
-    assert_eq!(event["relay"], authority);
-    assert_eq!(event["msg"]["env"]["from"], bob_addr);
+    assert_eq!(event["relay"], env.authority);
+    assert_eq!(event["msg"]["env"]["from"], env.bob_addr);
+}
 
-    // Configure trusts the allowed sender; the handler sees only listed env.
-    let calls = root.join("calls");
-    let adapter = handler(&root, &calls);
-    let held = ecco(&alice, &[], &["inbox", "--json", "--since", "0"]).unwrap();
+#[test]
+fn dispatcher_handles_retries_context_encryption_and_failure_notices() {
+    let (url, events, _) = collector();
+    let env = TestRelay::start("runtime-dispatch", Some(&url));
+
+    let request: Value = serde_json::from_str(
+        &ecco(
+            &env.bob,
+            &[],
+            &[
+                "send",
+                "--to",
+                &env.alice_addr,
+                "--about",
+                "smoke",
+                "--kind",
+                "request",
+                "ping",
+            ],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let calls = env.root().join("calls");
+    let adapter = handler(env.root(), &calls);
+    let held = ecco(&env.alice, &[], &["inbox", "--json", "--since", "0"]).unwrap();
     assert!(held.contains("\"held\":[{"));
     ecco(
-        &alice,
+        &env.alice,
         &[],
         &[
             "dispatcher",
@@ -323,18 +416,18 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
             "--handler-env",
             "WORKER_TEST_SETTING",
             "--allow",
-            &bob_addr,
+            &env.bob_addr,
             "--workdir",
-            root.to_str().unwrap(),
+            env.root().to_str().unwrap(),
         ],
     )
     .unwrap();
-    ecco(&alice, &[], &["dispatcher", "run", "--once"]).unwrap(); // handler fails: job retries
+    ecco(&env.alice, &[], &["dispatcher", "run", "--once"]).unwrap();
     let worker = [
         ("WORKER_TEST_SETTING", "configured"),
         ("UNRELATED_SECRET", "do not inherit"),
     ];
-    let db = rusqlite::Connection::open(alice.join("dispatcher.sqlite")).unwrap();
+    let db = rusqlite::Connection::open(env.alice.join("dispatcher.sqlite")).unwrap();
     let status = || -> Vec<(String, i64)> {
         db.prepare("SELECT status,attempts FROM jobs ORDER BY rowid")
             .unwrap()
@@ -345,13 +438,13 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
     };
     assert_eq!(status(), vec![("retrying".to_string(), 1)]);
     db.execute("UPDATE jobs SET next_at=0", []).unwrap();
-    ecco(&alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
-    assert_eq!(fs::read_to_string(&calls).unwrap(), "0"); // first request: nothing before it
+    ecco(&env.alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "0");
     assert_eq!(status(), vec![("completed".to_string(), 2)]);
-    let messages = thread(&bob, "smoke");
+    let messages = thread(&env.bob, "smoke");
     let replies: Vec<&Value> = messages
         .iter()
-        .filter(|m| m["env"]["from"] == alice_addr)
+        .filter(|m| m["env"]["from"] == env.alice_addr)
         .collect();
     assert_eq!(replies.len(), 2, "{messages:?}");
     assert!(replies
@@ -361,20 +454,18 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
     assert_eq!(replies[0]["env"]["body"]["text"], "pong");
     assert_eq!(replies[1]["env"]["kind"], "request");
 
-    // A restart after a crash reuses the saved result and never replies twice.
     db.execute("UPDATE jobs SET status='running'", []).unwrap();
-    ecco(&alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
+    ecco(&env.alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
     assert_eq!(fs::read_to_string(&calls).unwrap(), "0");
-    assert_eq!(thread(&bob, "smoke").len(), 3);
+    assert_eq!(thread(&env.bob, "smoke").len(), 3);
 
-    // A second request on the thread arrives with the three earlier messages as context.
     ecco(
-        &bob,
+        &env.bob,
         &[],
         &[
             "send",
             "--to",
-            &alice_addr,
+            &env.alice_addr,
             "--about",
             "smoke",
             "--kind",
@@ -383,17 +474,16 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
         ],
     )
     .unwrap();
-    ecco(&alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
+    ecco(&env.alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
     assert_eq!(fs::read_to_string(&calls).unwrap(), "03");
 
-    // An encrypted request gets an encrypted reply; the endpoint sees ciphertext only.
     ecco(
-        &bob,
+        &env.bob,
         &[],
         &[
             "send",
             "--to",
-            &alice_addr,
+            &env.alice_addr,
             "--about",
             "private",
             "--kind",
@@ -403,9 +493,9 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
         ],
     )
     .unwrap();
-    ecco(&alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
+    ecco(&env.alice, &worker, &["dispatcher", "run", "--once"]).unwrap();
     assert_eq!(fs::read_to_string(&calls).unwrap(), "030");
-    let private = thread(&bob, "private");
+    let private = thread(&env.bob, "private");
     let reply = private
         .iter()
         .find(|m| m["env"]["kind"] == "finding")
@@ -431,14 +521,13 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
     let seen = serde_json::to_string(&private_events).unwrap();
     assert!(!seen.contains("secret-dispatch") && !seen.contains("pong"));
 
-    // A handler that fails every attempt: the requester hears so, once.
     ecco(
-        &bob,
+        &env.bob,
         &[],
         &[
             "send",
             "--to",
-            &alice_addr,
+            &env.alice_addr,
             "--about",
             "broken",
             "--kind",
@@ -457,28 +546,32 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
     };
     for attempt in 1..=4 {
         db.execute("UPDATE jobs SET next_at=0", []).unwrap();
-        ecco(&alice, &[], &["dispatcher", "run", "--once"]).unwrap(); // no worker env: the handler fails
-        let expected = if attempt < 4 { "retrying" } else { "notify" };
-        assert_eq!(broken(), (expected.to_string(), attempt));
+        ecco(&env.alice, &[], &["dispatcher", "run", "--once"]).unwrap();
+        let expected = if attempt < 4 {
+            ("retrying".to_string(), attempt)
+        } else {
+            ("notify".to_string(), 0)
+        };
+        assert_eq!(broken(), expected);
     }
-    assert!(thread(&bob, "broken")
+    assert!(thread(&env.bob, "broken")
         .iter()
-        .all(|m| m["env"]["from"] != alice_addr));
-    ecco(&alice, &[], &["dispatcher", "run", "--once"]).unwrap();
-    assert_eq!(broken(), ("failed".to_string(), 5));
+        .all(|m| m["env"]["from"] != env.alice_addr));
+    ecco(&env.alice, &[], &["dispatcher", "run", "--once"]).unwrap();
+    assert_eq!(broken(), ("failed".to_string(), 1));
     db.execute(
         "UPDATE jobs SET status='notify',next_at=0 WHERE status='failed'",
         [],
     )
     .unwrap();
-    ecco(&alice, &[], &["dispatcher", "run", "--once"]).unwrap(); // a repeat sends nothing new
-    let notices: Vec<Value> = thread(&bob, "broken")
+    ecco(&env.alice, &[], &["dispatcher", "run", "--once"]).unwrap();
+    let notices: Vec<Value> = thread(&env.bob, "broken")
         .into_iter()
-        .filter(|m| m["env"]["from"] == alice_addr)
+        .filter(|m| m["env"]["from"] == env.alice_addr)
         .collect();
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0]["env"]["kind"], "finding");
-    let failed_request = thread(&bob, "broken")
+    let failed_request = thread(&env.bob, "broken")
         .into_iter()
         .find(|m| m["env"]["kind"] == "request")
         .unwrap();
@@ -490,11 +583,9 @@ fn relay_reports_stored_envelopes_and_the_dispatcher_answers_trusted_requests() 
         .as_str()
         .unwrap()
         .starts_with("This request was not handled."));
-    assert_eq!(fs::read_to_string(&calls).unwrap(), "030"); // the failing runs leave no mark
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "030");
 
-    let status_text = ecco(&alice, &[], &["dispatcher", "status"]).unwrap();
+    let status_text = ecco(&env.alice, &[], &["dispatcher", "status"]).unwrap();
     assert!(status_text.contains("completed: 3"), "{status_text}");
     assert!(status_text.contains("failed: 1"), "{status_text}");
-    drop(db);
-    fs::remove_dir_all(root).unwrap();
 }

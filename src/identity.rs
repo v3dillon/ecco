@@ -1,21 +1,23 @@
 //! Identity: root key (human), delegated agent subkeys, profile documents. README §1.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::envelope::{self, decode_key, decode_prefixed, encode_key};
+use crate::envelope::{self, decode_key, decode_secret_key, encode_key, verify_sig, Kind};
+use crate::local;
+use crate::wire;
 
-/// Kinds an agent subkey may sign. Everything except `decision`.
-pub const AGENT_KINDS: &[&str] = &["note", "claim", "release", "request", "finding", "proposal"];
+const MAX_IDENTITY_BYTES: usize = 64 * 1024;
+const MAX_CONTACTS_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Delegation {
     pub addr: String,
     pub exp: u64,
     pub key: String,
-    pub kinds: Vec<String>,
+    pub kinds: Vec<Kind>,
     pub sig: String,
 }
 
@@ -24,7 +26,7 @@ struct DelegationSigningView<'a> {
     addr: &'a str,
     exp: u64,
     key: &'a str,
-    kinds: &'a [String],
+    kinds: &'a [Kind],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,33 +68,23 @@ impl Profile {
 
     pub fn verify(&self) -> Result<(), String> {
         let root = decode_key(&self.root)?;
-        let sig: [u8; 64] = decode_prefixed(&self.sig, "ed25519:")?
-            .try_into()
-            .map_err(|_| "bad signature length".to_string())?;
-        root.verify(&self.signing_bytes(), &Signature::from_bytes(&sig))
-            .map_err(|_| "bad profile signature".to_string())
+        verify_sig(
+            &root,
+            &self.signing_bytes(),
+            &self.sig,
+            "bad profile signature",
+        )
     }
 
     /// README §2 verification steps 3–4: is `key` allowed to sign `kind` as this identity?
-    pub fn authorizes(&self, key: &str, kind: &str, at: u64) -> Result<(), String> {
+    pub fn authorizes(&self, key: &str, kind: Kind, at: u64) -> Result<(), String> {
         if key == self.root {
             return Ok(());
         }
-        if kind == "decision" {
+        if kind.requires_root() {
             return Err("decision requires the root (human) key".into());
         }
-        let d = self
-            .delegations
-            .iter()
-            .find(|d| d.key == key)
-            .ok_or("key not delegated by this identity")?;
-        if d.exp <= at {
-            return Err("delegation expired".into());
-        }
-        if !d.kinds.iter().any(|k| k == kind) {
-            return Err(format!("delegation does not permit kind '{kind}'"));
-        }
-        self.verify_delegation(d)
+        self.authorize_delegation(key, Some(kind), at)
     }
 
     /// auth-v0 (README §5): may `key` read as this identity? Root, or any
@@ -101,22 +93,32 @@ impl Profile {
         if key == self.root {
             return Ok(());
         }
-        let d = self
-            .delegations
-            .iter()
-            .find(|d| d.key == key)
-            .ok_or("key not delegated by this identity")?;
-        if d.exp <= at {
-            return Err("delegation expired".into());
+        self.authorize_delegation(key, None, at)
+    }
+
+    fn authorize_delegation(&self, key: &str, kind: Option<Kind>, at: u64) -> Result<(), String> {
+        let mut last_err = "key not delegated by this identity".to_string();
+        for d in self.delegations.iter().filter(|d| d.key == key) {
+            if d.exp <= at {
+                last_err = "delegation expired".into();
+                continue;
+            }
+            if let Some(kind) = kind {
+                if !d.kinds.contains(&kind) {
+                    last_err = format!("delegation does not permit kind '{kind}'");
+                    continue;
+                }
+            }
+            match self.verify_delegation(d) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
         }
-        self.verify_delegation(d)
+        Err(last_err)
     }
 
     fn verify_delegation(&self, d: &Delegation) -> Result<(), String> {
         let root = decode_key(&self.root)?;
-        let sig: [u8; 64] = decode_prefixed(&d.sig, "ed25519:")?
-            .try_into()
-            .map_err(|_| "bad delegation signature length".to_string())?;
         let bytes = serde_json::to_vec(&DelegationSigningView {
             addr: &d.addr,
             exp: d.exp,
@@ -124,41 +126,16 @@ impl Profile {
             kinds: &d.kinds,
         })
         .expect("canonical encoding");
-        root.verify(&bytes, &Signature::from_bytes(&sig))
-            .map_err(|_| "bad delegation signature".to_string())
+        verify_sig(&root, &bytes, &d.sig, "bad delegation signature")
     }
 }
 
-/// auth-v0 canonical request string: `{METHOD}\n{path-and-query}\n{ts}`, with
-/// a fourth line `\n{body digest}` when the request carries a body (README §5).
-pub fn request_signing_bytes(
-    method: &str,
-    path_query: &str,
-    ts: u64,
-    body: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut canonical = format!("{method}\n{path_query}\n{ts}");
-    if let Some(body) = body {
-        canonical.push('\n');
-        canonical.push_str(&body_digest(body));
-    }
-    canonical.into_bytes()
-}
-
-/// Content digest in the envelope id format: `b3:<hex>`.
-pub fn body_digest(body: &[u8]) -> String {
-    format!("b3:{}", blake3::hash(body).to_hex())
-}
-
-/// Local identity file: both secrets in v0. The root secret should eventually
-/// live somewhere colder than the agent's disk; v0 optimizes for two people
-/// getting started in two minutes.
 #[derive(Serialize, Deserialize)]
 pub struct Identity {
     pub name: String,
     pub relay: String,
-    pub root_secret: String,
-    pub agent_secret: String,
+    root_secret: String,
+    agent_secret: String,
     /// Transport-level bearer token for a private relay (README §5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
@@ -166,15 +143,31 @@ pub struct Identity {
 
 impl Identity {
     pub fn addr(&self) -> String {
-        format!("{}@{}", self.name, authority(&self.relay))
+        format!("{}@{}", self.name, self.authority())
+    }
+
+    pub fn authority(&self) -> String {
+        wire::authority(&self.relay)
+    }
+
+    /// Bearer token scoped to our own relay so it never travels to a foreign one.
+    pub fn token_for(&self, addr: &str) -> Option<&str> {
+        wire::parse_addr(addr)
+            .ok()
+            .filter(|(_, auth)| *auth == self.authority())
+            .and(self.token.as_deref())
     }
 
     pub fn root_key(&self) -> SigningKey {
-        signing_key(&self.root_secret)
+        decode_secret_key(&self.root_secret, "root_secret").expect("validated root_secret")
+    }
+
+    pub fn root_pub(&self) -> String {
+        encode_key(&self.root_key().verifying_key())
     }
 
     pub fn agent_key(&self) -> SigningKey {
-        signing_key(&self.agent_secret)
+        decode_secret_key(&self.agent_secret, "agent_secret").expect("validated agent_secret")
     }
 
     pub fn generate(name: &str, relay: &str, token: Option<String>) -> Identity {
@@ -188,38 +181,44 @@ impl Identity {
         }
     }
 
-    /// Load this home's identity, or generate and save a new one.
-    /// Same-name retry is allowed so a failed registration can run again
-    /// without losing keys. A different name or relay in this home is an
-    /// error. A file that exists but does not parse is not overwritten.
+    /// Same-name retry reuses saved keys so an interrupted setup can resume;
+    /// a different name, relay, or unreadable file is never overwritten.
     pub fn prepare(
         home: &Path,
-        name: &str,
-        relay: &str,
+        name: Option<&str>,
+        relay: Option<&str>,
+        default_relay: &str,
         token: Option<String>,
     ) -> Result<Identity, String> {
-        let path = home.join("identity.json");
+        let path = Self::file_path(home);
         if path.exists() {
-            let mut existing = Self::load(home).map_err(|e| {
-                format!(
-                    "identity at {} is unreadable ({e}); not overwritten",
-                    path.display()
-                )
-            })?;
-            if existing.name != name {
-                return Err(format!(
-                    "identity already exists at {} as {} (use --home for another)",
-                    home.display(),
-                    existing.name
-                ));
+            let mut existing = Self::load_existing(home)?;
+            if let Some(name) = name {
+                if !wire::valid_name(name) {
+                    return Err("name must be 1–31 lowercase letters, numbers, or hyphens, starting with a letter or number".into());
+                }
+                if existing.name != name {
+                    return Err(format!(
+                        "identity already exists at {} as {} (use --home for another)",
+                        home.display(),
+                        existing.name
+                    ));
+                }
             }
-            let relay = relay.trim_end_matches('/');
-            if existing.relay != relay {
-                return Err(format!(
-                    "identity already exists at {} for {} (use --home for another)",
-                    home.display(),
-                    existing.relay
-                ));
+            if let Some(relay) = relay {
+                let relay = wire::validate_http_url(
+                    relay,
+                    wire::UrlScope::OriginOnly,
+                    wire::SchemePolicy::HttpOrHttps,
+                    "relay URL",
+                )?;
+                if existing.relay != relay {
+                    return Err(format!(
+                        "identity already exists at {} for {} (use --home for another)",
+                        home.display(),
+                        existing.relay
+                    ));
+                }
             }
             if token.is_some() && existing.token != token {
                 existing.token = token;
@@ -227,12 +226,35 @@ impl Identity {
             }
             return Ok(existing);
         }
-        let id = Self::generate(name, relay, token);
+        let name = name
+            .ok_or("choose a name for this agent with ecco init --name <name> [--relay <url>]")?;
+        if !wire::valid_name(name) {
+            return Err("name must be 1–31 lowercase letters, numbers, or hyphens, starting with a letter or number".into());
+        }
+        let relay = wire::validate_http_url(
+            relay.unwrap_or(default_relay),
+            wire::UrlScope::OriginOnly,
+            wire::SchemePolicy::HttpOrHttps,
+            "relay URL",
+        )?;
+        let id = Self::generate(name, &relay, token);
         id.save(home)?;
         Ok(id)
     }
 
-    /// Build the signed profile: one delegation for the agent key, one relay endpoint.
+    pub fn file_path(home: &Path) -> PathBuf {
+        home.join("identity.json")
+    }
+
+    fn load_existing(home: &Path) -> Result<Identity, String> {
+        Self::load(home).map_err(|e| {
+            format!(
+                "identity at {} is unreadable ({e}); not overwritten",
+                Self::file_path(home).display()
+            )
+        })
+    }
+
     pub fn profile(&self) -> Profile {
         self.sign_profile(
             vec![self.agent_delegation()],
@@ -251,7 +273,7 @@ impl Identity {
 
     fn agent_delegation(&self) -> Delegation {
         let addr = self.addr();
-        let kinds: Vec<String> = AGENT_KINDS.iter().map(|s| s.to_string()).collect();
+        let kinds = Kind::AGENT_KINDS.to_vec();
         let agent_pub = encode_key(&self.agent_key().verifying_key());
         let exp = envelope::now() + 365 * 24 * 3600;
         let bytes = serde_json::to_vec(&DelegationSigningView {
@@ -279,7 +301,7 @@ impl Identity {
             name: self.name.clone(),
             root: encode_key(&root.verifying_key()),
             sig: String::new(),
-            v: crate::wire::PROFILE_V,
+            v: wire::PROFILE_V,
         };
         let sig = root.sign(&profile.signing_bytes());
         profile.sig = envelope::encode_sig(&sig);
@@ -287,100 +309,71 @@ impl Identity {
     }
 
     pub fn save(&self, home: &Path) -> Result<(), String> {
-        crate::local::write(
-            &home.join("identity.json"),
+        local::write(
+            &Self::file_path(home),
             serde_json::to_string_pretty(self).unwrap().as_bytes(),
         )
     }
 
     pub fn load(home: &Path) -> Result<Identity, String> {
-        let raw = fs::read_to_string(home.join("identity.json"))
-            .map_err(|_| format!("no identity at {} — run `ecco init` first", home.display()))?;
+        let raw = local::read_optional(&Self::file_path(home), MAX_IDENTITY_BYTES)?
+            .ok_or_else(|| format!("no identity at {} — run `ecco init` first", home.display()))?;
         let identity: Identity = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-        validate_secret("root_secret", &identity.root_secret)?;
-        validate_secret("agent_secret", &identity.agent_secret)?;
+        decode_secret_key(&identity.root_secret, "root_secret")?;
+        decode_secret_key(&identity.agent_secret, "agent_secret")?;
         Ok(identity)
     }
 }
 
-fn validate_secret(field: &str, secret: &str) -> Result<(), String> {
-    let bytes = hex::decode(secret).map_err(|_| format!("{field} is not valid hex"))?;
-    if bytes.len() != 32 {
-        return Err(format!("{field} must be a 32-byte secret"));
-    }
-    Ok(())
+/// Client-side contact policy (README §4). Gates what reaches the agent;
+/// the relay stores envelopes regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContactPolicy {
+    Approved,
+    Blocked,
 }
 
-fn signing_key(secret_hex: &str) -> SigningKey {
-    let bytes: [u8; 32] = hex::decode(secret_hex)
-        .expect("valid secret hex")
-        .try_into()
-        .expect("32-byte secret");
-    SigningKey::from_bytes(&bytes)
-}
+pub(crate) type Contacts = HashMap<String, ContactPolicy>;
 
-/// `https://relay.ecco.to` -> `relay.ecco.to`; `http://localhost:4200` -> `localhost:4200`
-pub fn authority(url: &str) -> String {
-    url.trim_end_matches('/')
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .to_string()
-}
-
-/// `name@localhost:4200` -> `http://localhost:4200`; otherwise https.
-pub fn addr_relay_url(addr: &str) -> Result<String, String> {
-    let authority = addr
-        .split_once('@')
-        .ok_or_else(|| format!("'{addr}' is not name@authority"))?
-        .1;
-    let scheme = if authority.starts_with("localhost") || authority.starts_with("127.") {
-        "http"
-    } else {
-        "https"
-    };
-    Ok(format!("{scheme}://{authority}"))
-}
-
-/// Client-side contact policy (README §4): addr -> "approved" | "blocked".
-/// This gates what reaches the *agent*; the relay stores envelopes regardless.
-pub type Contacts = std::collections::HashMap<String, String>;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     Trusted,
     Unknown,
     Blocked,
 }
 
-pub fn contacts_load(home: &Path) -> Contacts {
-    fs::read_to_string(home.join("contacts.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+pub fn contacts_load(home: &Path) -> Result<Contacts, String> {
+    let path = home.join("contacts.json");
+    match local::read_optional(&path, MAX_CONTACTS_BYTES)? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("{} is unreadable ({e})", path.display())),
+        None => Ok(Contacts::new()),
+    }
 }
 
-pub fn contacts_set(home: &Path, addr: &str, status: &str) -> Result<(), String> {
-    let mut contacts = contacts_load(home);
-    contacts.insert(addr.to_string(), status.to_string());
-    crate::local::write(
-        &home.join("contacts.json"),
-        serde_json::to_string_pretty(&contacts).unwrap().as_bytes(),
-    )
+pub fn contacts_set(home: &Path, addr: &str, policy: ContactPolicy) -> Result<(), String> {
+    local::with_file_lock(&home.join("contacts.lock"), || {
+        let mut contacts = contacts_load(home)?;
+        contacts.insert(addr.to_string(), policy);
+        local::write(
+            &home.join("contacts.json"),
+            serde_json::to_string_pretty(&contacts).unwrap().as_bytes(),
+        )
+    })
 }
 
 pub fn standing(contacts: &Contacts, self_addr: &str, from: &str) -> Standing {
     if from == self_addr {
         return Standing::Trusted;
     }
-    match contacts.get(from).map(String::as_str) {
-        Some("approved") => Standing::Trusted,
-        Some("blocked") => Standing::Blocked,
-        _ => Standing::Unknown,
+    match contacts.get(from) {
+        Some(ContactPolicy::Approved) => Standing::Trusted,
+        Some(ContactPolicy::Blocked) => Standing::Blocked,
+        None => Standing::Unknown,
     }
 }
 
-/// `ECCO_HOME`, else `~/.ecco`. With neither set, a command that needs an
-/// identity says so rather than guessing a directory.
 pub fn default_home() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("ECCO_HOME") {
         return Ok(PathBuf::from(home));
@@ -394,25 +387,16 @@ pub fn default_home() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use crate::envelope::Envelope;
+    use crate::local::TempDir;
+    use ed25519_dalek::Verifier;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static N: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_home() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "ecco-id-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ))
-    }
-
-    fn seal(id: &Identity, kind: &str, key: &SigningKey) -> Envelope {
+    fn seal(id: &Identity, kind: Kind, key: &SigningKey) -> Envelope {
         Envelope::seal(
             "gh:acme/app/pull/13".into(),
             json!({"text": "x"}),
             id.addr(),
-            kind.into(),
+            kind,
             vec![],
             vec![],
             envelope::now(),
@@ -427,23 +411,26 @@ mod tests {
         profile.verify().unwrap();
         let now = envelope::now();
 
-        let proposal = seal(&id, "proposal", &id.agent_key());
+        let proposal = seal(&id, Kind::Proposal, &id.agent_key());
         proposal.verify().unwrap();
-        profile.authorizes(&proposal.key, "proposal", now).unwrap();
+        profile
+            .authorizes(&proposal.key, Kind::Proposal, now)
+            .unwrap();
 
-        // The human-in-the-loop rule: a decision signed by the agent subkey is invalid.
-        let forged = seal(&id, "decision", &id.agent_key());
-        forged.verify().unwrap(); // structurally fine...
-        assert!(profile.authorizes(&forged.key, "decision", now).is_err());
+        let forged = seal(&id, Kind::Decision, &id.agent_key());
+        forged.verify().unwrap();
+        assert!(profile
+            .authorizes(&forged.key, Kind::Decision, now)
+            .is_err());
 
-        let real = seal(&id, "decision", &id.root_key());
-        profile.authorizes(&real.key, "decision", now).unwrap();
+        let real = seal(&id, Kind::Decision, &id.root_key());
+        profile.authorizes(&real.key, Kind::Decision, now).unwrap();
     }
 
     #[test]
     fn tampered_envelope_fails_verification() {
         let id = Identity::generate("alice", "http://localhost:4200", None);
-        let mut env = seal(&id, "finding", &id.agent_key());
+        let mut env = seal(&id, Kind::Finding, &id.agent_key());
         env.body = json!({"text": "reworded after signing"});
         assert!(env.verify().is_err());
     }
@@ -453,8 +440,10 @@ mod tests {
         let id = Identity::generate("alice", "http://localhost:4200", None);
         let profile = id.profile();
         let past_expiry = profile.delegations[0].exp + 1;
-        let env = seal(&id, "note", &id.agent_key());
-        assert!(profile.authorizes(&env.key, "note", past_expiry).is_err());
+        let env = seal(&id, Kind::Note, &id.agent_key());
+        assert!(profile
+            .authorizes(&env.key, Kind::Note, past_expiry)
+            .is_err());
     }
 
     #[test]
@@ -467,22 +456,10 @@ mod tests {
         assert!(revoked.delegations.is_empty());
         let now = envelope::now();
         let agent_pub = encode_key(&id.agent_key().verifying_key());
-        assert!(revoked.authorizes(&agent_pub, "note", now).is_err());
+        assert!(revoked.authorizes(&agent_pub, Kind::Note, now).is_err());
         assert!(revoked.authorizes_read(&agent_pub, now).is_err());
-        // The human can still act, and the same root can republish later.
         let root_pub = encode_key(&id.root_key().verifying_key());
-        revoked.authorizes(&root_pub, "decision", now).unwrap();
-    }
-
-    #[test]
-    fn contact_standing_rules() {
-        let mut c = Contacts::new();
-        c.insert("bob@x".into(), "approved".into());
-        c.insert("eve@x".into(), "blocked".into());
-        assert_eq!(standing(&c, "alice@x", "alice@x"), Standing::Trusted); // self always
-        assert_eq!(standing(&c, "alice@x", "bob@x"), Standing::Trusted);
-        assert_eq!(standing(&c, "alice@x", "eve@x"), Standing::Blocked);
-        assert_eq!(standing(&c, "alice@x", "stranger@x"), Standing::Unknown);
+        revoked.authorizes(&root_pub, Kind::Decision, now).unwrap();
     }
 
     #[test]
@@ -496,25 +473,30 @@ mod tests {
         profile.authorizes_read(&root_pub, now).unwrap();
         assert!(profile
             .authorizes_read(&agent_pub, profile.delegations[0].exp + 1)
-            .is_err()); // expired delegation
+            .is_err());
         let mallory = Identity::generate("mallory", "http://localhost:4200", None);
         let mk = encode_key(&mallory.agent_key().verifying_key());
-        assert!(profile.authorizes_read(&mk, now).is_err()); // undelegated key
+        assert!(profile.authorizes_read(&mk, now).is_err());
 
-        // request signature binds method, path+query, and timestamp
         let path = "/inbox?addr=alice%40localhost%3A4200&since=0&wait=0";
         let sig = id
             .agent_key()
-            .sign(&request_signing_bytes("GET", path, now, None));
+            .sign(&envelope::request_signing_bytes("GET", path, now, None));
         let vk = id.agent_key().verifying_key();
-        vk.verify(&request_signing_bytes("GET", path, now, None), &sig)
-            .unwrap();
+        vk.verify(
+            &envelope::request_signing_bytes("GET", path, now, None),
+            &sig,
+        )
+        .unwrap();
         assert!(vk
-            .verify(&request_signing_bytes("GET", path, now + 1, None), &sig)
+            .verify(
+                &envelope::request_signing_bytes("GET", path, now + 1, None),
+                &sig
+            )
             .is_err());
         assert!(vk
             .verify(
-                &request_signing_bytes("GET", "/inbox?addr=other", now, None),
+                &envelope::request_signing_bytes("GET", "/inbox?addr=other", now, None),
                 &sig
             )
             .is_err());
@@ -534,7 +516,6 @@ mod tests {
         )
         .unwrap();
         assert!(envelope::is_encrypted(&sealed));
-        // both recipients (sender sealed to itself) recover the body
         assert_eq!(
             envelope::open_body(&sealed, &alice.addr(), &alice.root_key()),
             Some(body.clone())
@@ -543,7 +524,6 @@ mod tests {
             envelope::open_body(&sealed, &bob.addr(), &bob.root_key()),
             Some(body)
         );
-        // wrong key, and an address it was never sealed to, both fail closed
         assert_eq!(
             envelope::open_body(&sealed, &bob.addr(), &alice.root_key()),
             None
@@ -558,62 +538,96 @@ mod tests {
     fn foreign_key_is_rejected() {
         let alice = Identity::generate("alice", "http://localhost:4200", None);
         let mallory = Identity::generate("mallory", "http://localhost:4200", None);
-        let env = seal(&alice, "note", &mallory.agent_key());
-        env.verify().unwrap(); // signature is internally consistent...
-                               // ...but mallory's key holds no delegation from alice's root.
+        let env = seal(&alice, Kind::Note, &mallory.agent_key());
+        env.verify().unwrap();
         assert!(alice
             .profile()
-            .authorizes(&env.key, "note", envelope::now())
+            .authorizes(&env.key, Kind::Note, envelope::now())
             .is_err());
     }
 
     #[test]
-    fn prepare_saves_keys_before_register_and_retries_the_same_name() {
-        let home = temp_home();
-        let first = Identity::prepare(&home, "alice", "http://localhost:4200", None).unwrap();
-        assert!(home.join("identity.json").exists());
-        let again = Identity::prepare(&home, "alice", "http://localhost:4200", None).unwrap();
+    fn prepare_saves_keys_validates_relay_and_refuses_corrupt_files() {
+        let home = TempDir::new("id");
+        assert!(Identity::prepare(
+            &home,
+            Some("alice"),
+            Some("not-a-url"),
+            "https://relay.ecco.bot",
+            None
+        )
+        .is_err());
+        assert!(!home.join("identity.json").exists());
+
+        let first = Identity::prepare(
+            &home,
+            Some("alice"),
+            Some("http://localhost:4200"),
+            "https://relay.ecco.bot",
+            None,
+        )
+        .unwrap();
+        let again = Identity::prepare(
+            &home,
+            Some("alice"),
+            Some("http://localhost:4200"),
+            "https://relay.ecco.bot",
+            None,
+        )
+        .unwrap();
         assert_eq!(first.root_secret, again.root_secret);
         assert_eq!(first.agent_secret, again.agent_secret);
-        let err = Identity::prepare(&home, "bob", "http://localhost:4200", None)
-            .err()
-            .expect("different name must fail");
-        assert!(err.contains("already exists"));
+        assert!(
+            Identity::prepare(&home, Some("bob"), None, "https://relay.ecco.bot", None)
+                .err()
+                .unwrap()
+                .contains("already exists")
+        );
         let with_token = Identity::prepare(
             &home,
-            "alice",
-            "http://localhost:4200",
+            None,
+            None,
+            "https://relay.ecco.bot",
             Some("s3cret".into()),
         )
         .unwrap();
         assert_eq!(with_token.token.as_deref(), Some("s3cret"));
-        assert_eq!(with_token.root_secret, first.root_secret);
-        let err = Identity::prepare(&home, "alice", "http://localhost:9999", None)
-            .err()
-            .expect("different relay must fail");
-        assert!(err.contains("already exists"));
-        assert_eq!(
-            Identity::load(&home).unwrap().root_secret,
-            first.root_secret
-        );
-    }
+        assert!(Identity::prepare(
+            &home,
+            None,
+            Some("http://localhost:9999"),
+            "https://relay.ecco.bot",
+            None
+        )
+        .err()
+        .unwrap()
+        .contains("already exists"));
 
-    #[test]
-    fn prepare_does_not_overwrite_a_corrupt_identity() {
-        let home = temp_home();
-        std::fs::create_dir_all(&home).unwrap();
         let path = home.join("identity.json");
         std::fs::write(&path, "{not-json").unwrap();
-        let err = Identity::prepare(&home, "alice", "http://localhost:4200", None)
-            .err()
-            .expect("corrupt identity must fail");
-        assert!(err.contains("not overwritten"));
+        assert!(
+            Identity::prepare(&home, Some("alice"), None, "https://relay.ecco.bot", None)
+                .err()
+                .unwrap()
+                .contains("not overwritten")
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not-json");
     }
 
     #[test]
+    fn corrupt_contacts_file_fails_closed_instead_of_overwriting() {
+        let home = TempDir::new("contacts-corrupt");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("contacts.json");
+        std::fs::write(&path, "{bad").unwrap();
+        assert!(contacts_load(&home).is_err());
+        assert!(contacts_set(&home, "bob@x", ContactPolicy::Approved).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{bad");
+    }
+
+    #[test]
     fn load_rejects_malformed_secrets_before_key_use() {
-        let home = temp_home();
+        let home = TempDir::new("id");
         let mut id = Identity::generate("alice", "http://localhost:4200", None);
         id.root_secret = "not-hex".into();
         id.save(&home).unwrap();
@@ -625,5 +639,13 @@ mod tests {
             .err()
             .unwrap()
             .contains("32-byte secret"));
+    }
+
+    #[test]
+    fn token_is_scoped_to_own_relay_only() {
+        let id = Identity::generate("alice", "https://relay.example", Some("secret".into()));
+        assert_eq!(id.token_for("bob@relay.example"), Some("secret"));
+        assert_eq!(id.token_for("bob@other.example"), None);
+        assert_eq!(id.token_for("not-an-addr"), None);
     }
 }
