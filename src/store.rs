@@ -94,6 +94,8 @@ CREATE INDEX IF NOT EXISTS msg_to_addr ON msg_to(addr, gseq);
 CREATE INDEX IF NOT EXISTS msg_to_gseq ON msg_to(gseq);
 CREATE TABLE IF NOT EXISTS retention (sender TEXT PRIMARY KEY, days INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reports (gseq INTEGER PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS wake_hooks (addr TEXT PRIMARY KEY, url TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS wake_queue (addr TEXT PRIMARY KEY, gseq INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0);
 ";
 
 const SQLITE_REPORTS_SELECT: &str = "SELECT m.gseq,m.tseq,m.received_at,m.env,r.attempts
@@ -447,6 +449,12 @@ impl Store {
                 "INSERT INTO msg_to(gseq,addr) VALUES(?1,?2)",
                 rusqlite::params![gseq, addr],
             ))?;
+            sq(tx.execute(
+                "INSERT INTO wake_queue(addr,gseq,attempts,next_at)
+                 SELECT ?1,?2,0,0 WHERE EXISTS(SELECT 1 FROM wake_hooks WHERE addr=?1)
+                 ON CONFLICT(addr) DO UPDATE SET gseq=MAX(wake_queue.gseq,excluded.gseq), attempts=0, next_at=0",
+                rusqlite::params![addr, gseq],
+            ))?;
         }
         sq(tx.execute(
             "INSERT OR IGNORE INTO participants(about,addr) VALUES(?1,?2)",
@@ -537,6 +545,72 @@ impl Store {
         sq(conn.execute(
             "UPDATE reports SET attempts=?2,next_at=?3 WHERE gseq=?1",
             rusqlite::params![gseq as i64, attempts, next_at as i64],
+        ))?;
+        Ok(())
+    }
+
+    pub fn set_wake(&self, addr: &str, url: &str, now: u64) -> Res<()> {
+        let conn = self.lock_conn()?;
+        sq(conn.execute(
+            "INSERT INTO wake_hooks(addr,url,updated_at) VALUES(?1,?2,?3)
+             ON CONFLICT(addr) DO UPDATE SET url=excluded.url, updated_at=excluded.updated_at",
+            rusqlite::params![addr, url, now as i64],
+        ))?;
+        Ok(())
+    }
+
+    pub fn get_wake(&self, addr: &str) -> Res<Option<String>> {
+        let conn = self.lock_conn()?;
+        sq(conn
+            .query_row("SELECT url FROM wake_hooks WHERE addr=?1", [addr], |r| {
+                r.get(0)
+            })
+            .optional())
+    }
+
+    pub fn delete_wake(&self, addr: &str) -> Res<bool> {
+        let mut conn = self.lock_conn()?;
+        let tx = sq(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        sq(tx.execute("DELETE FROM wake_queue WHERE addr=?1", [addr]))?;
+        let n = sq(tx.execute("DELETE FROM wake_hooks WHERE addr=?1", [addr]))?;
+        sq(tx.commit())?;
+        Ok(n > 0)
+    }
+
+    pub fn wakes_due(&self, now: u64, limit: usize) -> Res<Vec<(String, String, u64, u32)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = sq(conn.prepare(
+            "SELECT q.addr, h.url, q.gseq, q.attempts
+             FROM wake_queue q JOIN wake_hooks h ON h.addr=q.addr
+             WHERE q.next_at<=?1 ORDER BY q.next_at, q.addr LIMIT ?2",
+        ))?;
+        let rows = sq(stmt
+            .query_map(rusqlite::params![now as i64, limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)? as u64,
+                    row.get::<_, u32>(3)?,
+                ))
+            })
+            .and_then(|r| r.collect::<Result<Vec<_>, _>>()))?;
+        Ok(rows)
+    }
+
+    pub fn wake_done(&self, addr: &str, gseq: u64) -> Res<()> {
+        let conn = self.lock_conn()?;
+        sq(conn.execute(
+            "DELETE FROM wake_queue WHERE addr=?1 AND gseq<=?2",
+            rusqlite::params![addr, gseq as i64],
+        ))?;
+        Ok(())
+    }
+
+    pub fn wake_retry(&self, addr: &str, gseq: u64, attempts: u32, next_at: u64) -> Res<()> {
+        let conn = self.lock_conn()?;
+        sq(conn.execute(
+            "UPDATE wake_queue SET attempts=?3, next_at=?4 WHERE addr=?1 AND gseq<=?2",
+            rusqlite::params![addr, gseq as i64, attempts, next_at as i64],
         ))?;
         Ok(())
     }
@@ -804,5 +878,56 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(store.inbox(&bob.addr(), u64::MAX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wake_queue_coalesces_per_recipient_and_preserves_newer_messages_on_ack() {
+        let (_dir, store) = fresh();
+        let alice = Identity::generate("alice", "http://localhost:4200", None);
+        let bob = Identity::generate("bob", "http://localhost:4200", None);
+
+        // No wake hook registered yet => nothing queued.
+        store
+            .append(note(&alice, &bob, "before", 1), 10, false)
+            .unwrap();
+        assert!(store.wakes_due(100, 10).unwrap().is_empty());
+
+        store
+            .set_wake(&bob.addr(), "http://127.0.0.1:9999/wake", 20)
+            .unwrap();
+        assert_eq!(
+            store.get_wake(&bob.addr()).unwrap().as_deref(),
+            Some("http://127.0.0.1:9999/wake")
+        );
+
+        let m1 = store
+            .append(note(&alice, &bob, "one", 2), 21, false)
+            .unwrap();
+        let m2 = store
+            .append(note(&alice, &bob, "two", 3), 22, false)
+            .unwrap();
+        // Both messages coalesce into a single queued wake at the highest gseq.
+        let due = store.wakes_due(100, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, bob.addr());
+        assert_eq!(due[0].2, m2.gseq);
+
+        // Acking an older gseq does NOT erase the newer queued wake.
+        store.wake_done(&bob.addr(), m1.gseq).unwrap();
+        assert_eq!(store.wakes_due(100, 10).unwrap().len(), 1);
+
+        // Acking the latest gseq clears the queue while keeping the hook registered.
+        store.wake_done(&bob.addr(), m2.gseq).unwrap();
+        assert!(store.wakes_due(100, 10).unwrap().is_empty());
+        assert!(store.get_wake(&bob.addr()).unwrap().is_some());
+
+        // Deleting the wake clears both the hook and any pending queue entry.
+        store
+            .append(note(&alice, &bob, "three", 4), 23, false)
+            .unwrap();
+        assert_eq!(store.wakes_due(100, 10).unwrap().len(), 1);
+        assert!(store.delete_wake(&bob.addr()).unwrap());
+        assert!(store.get_wake(&bob.addr()).unwrap().is_none());
+        assert!(store.wakes_due(100, 10).unwrap().is_empty());
     }
 }

@@ -589,3 +589,326 @@ fn dispatcher_handles_retries_context_encryption_and_failure_notices() {
     assert!(status_text.contains("completed: 3"), "{status_text}");
     assert!(status_text.contains("failed: 1"), "{status_text}");
 }
+
+#[test]
+fn wake_hook_fires_signed_payloadless_post_and_clears() {
+    let env = TestRelay::start("wake-e2e", None);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let wake_url = format!("http://{}/wake", server.server_addr());
+
+    let received: Seen<(Value, Option<String>)> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&received);
+    std::thread::spawn(move || {
+        while let Ok(mut req) = server.recv() {
+            let mut raw = String::new();
+            let _ = std::io::Read::read_to_string(req.as_reader(), &mut raw);
+            let key = header(&req, wire::HEADER_KEY);
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            sink.lock().unwrap().push((parsed, key));
+            let _ = req.respond(tiny_http::Response::empty(204));
+        }
+    });
+
+    // Discover relay_key from /.well-known/ecco so we can verify the wake signer.
+    let meta: Value = serde_json::from_str(
+        &ureq::get(&format!("{}/.well-known/ecco", env.url))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    let relay_key = meta["relay_key"].as_str().unwrap().to_string();
+
+    // Register wake URL via CLI and check status.
+    let set_out: Value =
+        serde_json::from_str(&ecco(&env.alice, &[], &["wake", "set", &wake_url]).unwrap()).unwrap();
+    assert_eq!(set_out["ok"], true);
+    assert_eq!(set_out["url"], wake_url);
+
+    let status_out: Value =
+        serde_json::from_str(&ecco(&env.alice, &[], &["wake", "status"]).unwrap()).unwrap();
+    assert_eq!(status_out["url"], wake_url);
+
+    // Bob sends an encrypted message to Alice -> relay wakes Alice with zero plaintext.
+    ecco(
+        &env.bob,
+        &[],
+        &[
+            "send",
+            "--to",
+            &env.alice_addr,
+            "--about",
+            "ub:factory/task-99",
+            "--kind",
+            "request",
+            "--encrypt",
+            "super-secret-payload",
+        ],
+    )
+    .unwrap();
+
+    wait_until("wake delivered", || !received.lock().unwrap().is_empty());
+    let first = received.lock().unwrap()[0].clone();
+    assert_eq!(first.0["schema"], wire::WAKE);
+    assert_eq!(first.0["addr"], env.alice_addr);
+    assert_eq!(first.0["relay"], env.authority);
+    assert!(first.0["gseq"].as_u64().unwrap() >= 1);
+    assert_eq!(first.1.as_deref(), Some(relay_key.as_str()));
+    let dumped = first.0.to_string();
+    assert!(!dumped.contains("super-secret-payload"));
+    assert!(!dumped.contains("ub:factory/task-99"));
+
+    // Clear wake hook -> subsequent messages do not fire wakes.
+    let cleared: Value =
+        serde_json::from_str(&ecco(&env.alice, &[], &["wake", "clear"]).unwrap()).unwrap();
+    assert_eq!(cleared["url"], Value::Null);
+    let count_before = received.lock().unwrap().len();
+    ecco(
+        &env.bob,
+        &[],
+        &[
+            "send",
+            "--to",
+            &env.alice_addr,
+            "--about",
+            "ub:factory/task-100",
+            "after-clear",
+        ],
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(received.lock().unwrap().len(), count_before);
+}
+
+#[test]
+fn mcp_events_poll_and_push_stream_enforce_trust_filters_and_cancellation() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let env = TestRelay::start("mcp-events-e2e", None);
+
+    let mut child = Command::new(ECCO)
+        .arg("--home")
+        .arg(&env.alice)
+        .arg("mcp")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Ok(v) = serde_json::from_str::<Value>(line.trim()) {
+                let _ = tx.send(v);
+            }
+            line.clear();
+        }
+    });
+
+    let mut send_rpc = |v: Value| {
+        writeln!(stdin, "{v}").unwrap();
+        stdin.flush().unwrap();
+    };
+    let recv_msg = || {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("expected MCP message")
+    };
+
+    // 1. Initialize advertises io.modelcontextprotocol/events.
+    send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2026-07-28" }
+    }));
+    let init = recv_msg();
+    assert_eq!(init["id"], 1);
+    assert_eq!(
+        init["result"]["capabilities"]["extensions"][wire::MCP_EVENTS_EXTENSION]["listChanged"],
+        false
+    );
+
+    // 2. events/list returns ecco.message and ecco.held.
+    send_rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "events/list" }));
+    let list = recv_msg();
+    assert_eq!(list["result"]["events"].as_array().unwrap().len(), 2);
+
+    // 3. events/poll with cursor: null starts from now.
+    send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "events/poll",
+        "params": { "name": "message.received", "cursor": null }
+    }));
+    let head = recv_msg();
+    assert_eq!(head["result"]["events"].as_array().unwrap().len(), 0);
+    let start_cursor = head["result"]["cursor"].as_str().unwrap().to_string();
+
+    // 4. Untrusted Bob sends a secret message: held event fires without body, message event hides it.
+    ecco(
+        &env.bob,
+        &[],
+        &[
+            "send",
+            "--to",
+            &env.alice_addr,
+            "--about",
+            "ub:untrusted",
+            "--kind",
+            "request",
+            "UNTRUSTED_SECRET_PROMPT_INJECTION",
+        ],
+    )
+    .unwrap();
+
+    send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "events/poll",
+        "params": { "name": "message.received", "cursor": start_cursor }
+    }));
+    let msg_poll = recv_msg();
+    assert_eq!(msg_poll["result"]["events"].as_array().unwrap().len(), 0);
+    assert!(!msg_poll
+        .to_string()
+        .contains("UNTRUSTED_SECRET_PROMPT_INJECTION"));
+
+    send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "events/poll",
+        "params": { "name": "message.held", "cursor": start_cursor }
+    }));
+    let held_poll = recv_msg();
+    let held_events = held_poll["result"]["events"].as_array().unwrap();
+    assert_eq!(held_events.len(), 1);
+    assert_eq!(held_events[0]["name"], "message.held");
+    assert_eq!(held_events[0]["data"]["sender"], env.bob_addr);
+    assert_eq!(held_events[0]["data"]["kind"], "request");
+    assert!(!held_poll
+        .to_string()
+        .contains("UNTRUSTED_SECRET_PROMPT_INJECTION"));
+
+    // 5. Alice trusts Bob, opens a live filtered push stream (`events/stream`) with short heartbeat.
+    ecco(&env.alice, &[], &["trust", &env.bob_addr]).unwrap();
+    send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": "sub-ub",
+        "method": "events/stream",
+        "params": {
+            "name": "message.received",
+            "arguments": { "about": "ub:*", "kinds": ["request"] },
+            "cursor": null,
+            "heartbeatMs": 200
+        }
+    }));
+    let active = recv_msg();
+    assert_eq!(active["method"], "notifications/events/active");
+    assert_eq!(active["params"]["truncated"], false);
+    assert_eq!(
+        active["params"]["_meta"][wire::MCP_SUBSCRIPTION_ID_META],
+        "sub-ub"
+    );
+
+    // Non-matching message is filtered out; heartbeat still advances cursor.
+    ecco(
+        &env.bob,
+        &[],
+        &[
+            "send",
+            "--to",
+            &env.alice_addr,
+            "--about",
+            "other:ignored",
+            "--kind",
+            "note",
+            "skip-me",
+        ],
+    )
+    .unwrap();
+
+    // Matching encrypted message is delivered decrypted over the push stream.
+    ecco(
+        &env.bob,
+        &[],
+        &[
+            "send",
+            "--to",
+            &env.alice_addr,
+            "--about",
+            "ub:factory/build-7",
+            "--kind",
+            "request",
+            "--encrypt",
+            "build-this-branch",
+        ],
+    )
+    .unwrap();
+
+    let mut saw_event = None;
+    let mut saw_heartbeat = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (saw_event.is_none() || !saw_heartbeat) && Instant::now() < deadline {
+        let msg = recv_msg();
+        match msg["method"].as_str() {
+            Some("notifications/events/event") => {
+                assert_eq!(
+                    msg["params"]["_meta"][wire::MCP_SUBSCRIPTION_ID_META],
+                    "sub-ub"
+                );
+                assert_eq!(msg["params"]["name"], "message.received");
+                assert_eq!(msg["params"]["data"]["env"]["about"], "ub:factory/build-7");
+                assert_eq!(
+                    msg["params"]["data"]["env"]["body"]["text"],
+                    "build-this-branch"
+                );
+                assert_eq!(msg["params"]["data"]["env"]["encrypted"], true);
+                assert!(msg["params"]["cursor"].as_str().is_some());
+                saw_event = Some(msg);
+            }
+            Some("notifications/events/heartbeat") => {
+                assert_eq!(
+                    msg["params"]["_meta"][wire::MCP_SUBSCRIPTION_ID_META],
+                    "sub-ub"
+                );
+                assert!(msg["params"]["cursor"].as_str().is_some());
+                saw_heartbeat = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_event.is_some(), "did not receive matching stream event");
+    assert!(saw_heartbeat, "did not receive stream heartbeat");
+
+    // 6. Cancel the stream via notifications/cancelled; concurrent ping still responds cleanly.
+    send_rpc(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "sub-ub", "reason": "done" }
+    }));
+    send_rpc(json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }));
+    let mut saw_ping = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_ping && Instant::now() < deadline {
+        let msg = recv_msg();
+        if msg["id"] == 99 {
+            saw_ping = true;
+        }
+    }
+    assert!(saw_ping, "ping response after cancel");
+
+    // Clean EOF shutdown.
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "ecco mcp exited with {status}");
+    reader_thread.join().unwrap();
+}

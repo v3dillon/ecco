@@ -12,6 +12,12 @@ pub const CONNECT: &str = "ecco-connect-v1";
 pub const TRANSFER: &str = "ecco-transfer-v1";
 /// What a relay POSTs to its operator's reporting endpoint.
 pub const ACTIVITY: &str = "ecco-activity-v1";
+/// What a relay POSTs to a registered wake endpoint when new inbox mail arrives.
+pub const WAKE: &str = "ecco-wake-v1";
+/// MCP Events extension identifier (SEP-3415).
+pub const MCP_EVENTS_EXTENSION: &str = "io.modelcontextprotocol/events";
+/// MCP Events push-stream subscription ID metadata key.
+pub const MCP_SUBSCRIPTION_ID_META: &str = "io.modelcontextprotocol/subscriptionId";
 /// What the dispatcher writes to a handler's stdin.
 pub const DISPATCH: &str = "ecco-dispatch-v1";
 /// `ecco status`.
@@ -35,6 +41,7 @@ pub enum UrlScope {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SchemePolicy {
+    HttpsOnly,
     HttpsOrLoopback,
     HttpOrHttps,
 }
@@ -97,8 +104,74 @@ pub fn addr_relay_url(addr: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{auth}"))
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+pub fn is_loopback_authority(auth: &str) -> bool {
+    url::Url::parse(&format!("https://{auth}"))
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
+pub fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+pub fn validate_wake_url(raw: &str, allow_private: bool) -> Result<String, String> {
+    let policy = if allow_private {
+        SchemePolicy::HttpsOrLoopback
+    } else {
+        SchemePolicy::HttpsOnly
+    };
+    let normalized = validate_http_url(raw, UrlScope::PathAllowed, policy, "wake URL")?;
+    if !allow_private {
+        let parsed = url::Url::parse(&normalized).map_err(|e| e.to_string())?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "wake URL needs a host".to_string())?;
+        let bare = host.trim_matches(|c| c == '[' || c == ']').to_lowercase();
+        if bare == "localhost"
+            || bare.ends_with(".localhost")
+            || bare.ends_with(".local")
+            || bare.ends_with(".internal")
+        {
+            return Err("wake URL cannot target a local or private host".into());
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if is_private_ip(ip) {
+                return Err("wake URL cannot target a private or loopback IP".into());
+            }
+        }
+    }
+    Ok(normalized)
 }
 
 pub fn validate_http_url(
@@ -112,6 +185,11 @@ pub fn validate_http_url(
         .host_str()
         .ok_or_else(|| format!("{label} needs a host"))?;
     match scheme_policy {
+        SchemePolicy::HttpsOnly => {
+            if url.scheme() != "https" {
+                return Err(format!("{label} must use HTTPS"));
+            }
+        }
         SchemePolicy::HttpOrHttps => {
             if !matches!(url.scheme(), "http" | "https") {
                 return Err(format!("{label} must use HTTP or HTTPS"));
@@ -232,5 +310,31 @@ mod tests {
         assert!(parse_addr("alice").is_err());
         assert!(parse_addr("@relay.example").is_err());
         assert!(parse_addr("a@b@c").is_err());
+
+        // Public wake URL validation blocks HTTP, loopback, and private/metadata hosts.
+        assert_eq!(
+            validate_wake_url("https://factory.ultrabra.in/api/open/ecco/wake", false).unwrap(),
+            "https://factory.ultrabra.in/api/open/ecco/wake"
+        );
+        for blocked in [
+            "http://factory.ultrabra.in/wake",
+            "http://127.0.0.1:4800/wake",
+            "https://localhost/wake",
+            "https://127.0.0.1/wake",
+            "https://10.0.0.1/wake",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.168.1.1/wake",
+            "https://100.64.0.1/wake",
+            "https://[::1]/wake",
+            "https://[fd00::1]/wake",
+            "https://factory.ultrabra.in/wake?secret=1",
+        ] {
+            assert!(validate_wake_url(blocked, false).is_err(), "{blocked}");
+        }
+        assert!(validate_wake_url("http://127.0.0.1:4800/wake", true).is_ok());
+        assert!(validate_wake_url("https://100.64.0.1/wake", true).is_ok());
+        assert!(is_loopback_authority("localhost:4200"));
+        assert!(is_loopback_authority("127.0.0.1:4200"));
+        assert!(!is_loopback_authority("relay.ecco.bot"));
     }
 }

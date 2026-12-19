@@ -4,6 +4,7 @@
 use ed25519_dalek::SigningKey;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::net::ToSocketAddrs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -34,6 +35,7 @@ const MSGS_PER_MIN_PER_SENDER: u32 = 120;
 const MSGS_PER_MIN_PER_IP: u32 = 300;
 const READS_PER_MIN_PER_IP: u32 = 600;
 const REGISTRATIONS_PER_MIN_PER_IP: u32 = 10;
+const WAKES_PER_MIN_PER_IP: u32 = 60;
 const MAX_LIMITS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REPORT_ACK_BYTES: usize = 64 * 1024;
 /// Reporting (deployment, not protocol): each stored envelope is POSTed once
@@ -41,6 +43,12 @@ const MAX_REPORT_ACK_BYTES: usize = 64 * 1024;
 const REPORT_BATCH: usize = 100;
 const REPORT_IDLE: Duration = Duration::from_secs(2);
 const REPORT_MAX_BACKOFF_SECS: u64 = 3600;
+/// Coalesced payload-less wake delivery (`POST /wake` registrations).
+const WAKE_BATCH: usize = 64;
+const WAKE_IDLE: Duration = Duration::from_secs(2);
+const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WAKE_MAX_ATTEMPTS: u32 = 5;
+const WAKE_MAX_BACKOFF_SECS: u64 = 60;
 
 struct LimiterState {
     last_pruned: u64,
@@ -193,6 +201,7 @@ pub struct RelayConfig {
     signed: bool,
     authority: String,
     allow_roots: bool,
+    allow_private_wake: bool,
     retention: Retention,
     registration: Option<ManagedRegistration>,
     reporting_url: Option<String>,
@@ -207,6 +216,7 @@ impl RelayConfig {
         signed: bool,
         authority: Option<String>,
         allow_roots: bool,
+        allow_private_wake: bool,
         limits_url: Option<String>,
         retention_days: Option<u32>,
     ) -> Result<Self, String> {
@@ -223,6 +233,9 @@ impl RelayConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("localhost:{port}"));
         let allow_roots = allow_roots || std::env::var("ECCO_RELAY_ALLOW_ROOTS").is_ok();
+        let allow_private_wake = allow_private_wake
+            || std::env::var("ECCO_RELAY_ALLOW_PRIVATE_WAKE").is_ok()
+            || wire::is_loopback_authority(&authority);
         let limits_url = match limits_url.or_else(|| std::env::var("ECCO_RELAY_LIMITS_URL").ok()) {
             Some(url) if !url.trim().is_empty() => Some(wire::validate_http_url(
                 &url,
@@ -292,6 +305,7 @@ impl RelayConfig {
             signed,
             authority,
             allow_roots,
+            allow_private_wake,
             retention,
             registration,
             reporting_url,
@@ -307,6 +321,7 @@ struct Relay {
     reporting_url: Option<String>,
     signed: bool,
     authority: String,
+    allow_private_wake: bool,
     root_policy: RootPolicy,
     limiter: Limiter,
     notify: (Mutex<u64>, Condvar),
@@ -352,6 +367,7 @@ pub fn run(cfg: RelayConfig) -> Result<(), String> {
         reporting_url: cfg.reporting_url,
         signed: cfg.signed,
         authority: cfg.authority,
+        allow_private_wake: cfg.allow_private_wake,
         root_policy,
         limiter: Limiter::new(),
         notify: (Mutex::new(0), Condvar::new()),
@@ -392,6 +408,20 @@ pub fn run(cfg: RelayConfig) -> Result<(), String> {
             while !local::cancelled() {
                 if !report_pass(&relay) {
                     sleep_until_cancelled(REPORT_IDLE);
+                }
+            }
+        }));
+    }
+    {
+        let relay = relay.clone();
+        background.push(std::thread::spawn(move || {
+            while !local::cancelled() {
+                let observed = *relay.notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !wake_pass(&relay) && !local::cancelled() {
+                    let guard = relay.notify.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard == observed && !local::cancelled() {
+                        let _ = relay.notify.1.wait_timeout(guard, WAKE_IDLE);
+                    }
                 }
             }
         }));
@@ -584,6 +614,40 @@ impl Relay {
                         .get("addr")
                         .ok_or((400, "addr required".into()))
                         .and_then(|addr| self.poll(&query, PollTarget::Inbox(addr)))
+                }
+            }
+            ("POST", "/wake") => {
+                if !self
+                    .limiter
+                    .allow(format!("wake:{ip}"), WAKES_PER_MIN_PER_IP)
+                {
+                    Err((429, "wake rate limit".into()))
+                } else {
+                    let addr =
+                        self.verify_signed_request(&req, "POST", &url, Some(body.as_bytes()))?;
+                    self.post_wake(&addr, &body)
+                }
+            }
+            ("GET", "/wake") => {
+                if !self
+                    .limiter
+                    .allow(format!("read:{ip}"), READS_PER_MIN_PER_IP)
+                {
+                    Err((429, "read rate limit".into()))
+                } else {
+                    let addr = self.verify_signed_request(&req, "GET", &url, None)?;
+                    self.get_wake(&addr)
+                }
+            }
+            ("DELETE", "/wake") => {
+                if !self
+                    .limiter
+                    .allow(format!("wake:{ip}"), WAKES_PER_MIN_PER_IP)
+                {
+                    Err((429, "wake rate limit".into()))
+                } else {
+                    let addr = self.verify_signed_request(&req, "DELETE", &url, None)?;
+                    self.delete_wake(&addr)
                 }
             }
             _ => Err((404, "not found".into())),
@@ -884,10 +948,102 @@ impl Relay {
         Ok(name)
     }
 
+    fn post_wake(&self, addr: &str, body: &str) -> Result<String, (u16, String)> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WakeRequest {
+            url: Option<String>,
+        }
+        let req: WakeRequest =
+            serde_json::from_str(body).map_err(|e| (400, format!("bad wake request: {e}")))?;
+        match req.url {
+            Some(raw) => {
+                let normalized =
+                    wire::validate_wake_url(&raw, self.allow_private_wake).map_err(|e| (400, e))?;
+                self.store
+                    .set_wake(addr, &normalized, envelope::now())
+                    .map_err(store_err)?;
+                Ok(serde_json::json!({ "ok": true, "addr": addr, "url": normalized }).to_string())
+            }
+            None => self.delete_wake(addr),
+        }
+    }
+
+    fn get_wake(&self, addr: &str) -> Result<String, (u16, String)> {
+        let url = self.store.get_wake(addr).map_err(store_err)?;
+        Ok(serde_json::json!({ "addr": addr, "url": url }).to_string())
+    }
+
+    fn delete_wake(&self, addr: &str) -> Result<String, (u16, String)> {
+        self.store.delete_wake(addr).map_err(store_err)?;
+        Ok(
+            serde_json::json!({ "ok": true, "addr": addr, "url": serde_json::Value::Null })
+                .to_string(),
+        )
+    }
+
+    /// One signed payload-less wake POST to a registered wake endpoint.
+    /// Carries no message body, sender, or subject — the receiver drains its
+    /// inbox using its own credentials.
+    fn deliver_wake(&self, addr: &str, url: &str, gseq: u64) -> Result<(), String> {
+        let normalized = wire::validate_wake_url(url, self.allow_private_wake)?;
+        let parsed = url::Url::parse(&normalized).map_err(|e| e.to_string())?;
+        if !self.allow_private_wake {
+            let host = parsed.host_str().ok_or("wake URL needs a host")?;
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<_> = (host, port)
+                .to_socket_addrs()
+                .map_err(|e| format!("could not resolve wake host '{host}': {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("wake host '{host}' resolved to no addresses"));
+            }
+            for sock in addrs {
+                if wire::is_private_ip(sock.ip()) {
+                    return Err(format!(
+                        "wake host '{host}' resolved to private IP {}",
+                        sock.ip()
+                    ));
+                }
+            }
+        }
+        let body = serde_json::json!({
+            "schema": wire::WAKE,
+            "relay": self.authority,
+            "addr": addr,
+            "gseq": gseq,
+        })
+        .to_string();
+        let req = client::no_redirect_agent(WAKE_TIMEOUT)
+            .post(&normalized)
+            .set("content-type", "application/json");
+        let _ = client::sign_request(
+            req,
+            None,
+            &self.key,
+            "POST",
+            parsed.path(),
+            Some(body.as_bytes()),
+        )
+        .send_string(&body)
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn verify_read(
         &self,
         req: &tiny_http::Request,
         path_query: &str,
+    ) -> Result<String, (u16, String)> {
+        self.verify_signed_request(req, "GET", path_query, None)
+    }
+
+    fn verify_signed_request(
+        &self,
+        req: &tiny_http::Request,
+        method: &str,
+        path_query: &str,
+        body: Option<&[u8]>,
     ) -> Result<String, (u16, String)> {
         let addr = header(req, wire::HEADER_ADDR).ok_or((401, "missing x-ecco-addr".into()))?;
         let key = header(req, wire::HEADER_KEY).ok_or((401, "missing x-ecco-key".into()))?;
@@ -911,7 +1067,7 @@ impl Relay {
         let vk = envelope::decode_key(&key).map_err(|e| (401, e))?;
         envelope::verify_sig(
             &vk,
-            &envelope::request_signing_bytes("GET", path_query, ts, None),
+            &envelope::request_signing_bytes(method, path_query, ts, body),
             &sig,
             "bad request signature",
         )
@@ -941,16 +1097,7 @@ impl Relay {
         q: &HashMap<String, String>,
         target: PollTarget<'_>,
     ) -> Result<String, (u16, String)> {
-        let since: u64 = match q.get("since") {
-            None => 0,
-            Some(s) => {
-                let parsed: u64 = s.parse().map_err(|_| (400, "bad since".into()))?;
-                if parsed > i64::MAX as u64 {
-                    return Err((400, "since out of range".into()));
-                }
-                parsed
-            }
-        };
+        let since = parse_since(q.get("since").map(String::as_str))?;
         let requested_wait: u64 = q
             .get("wait")
             .and_then(|s| s.parse().ok())
@@ -986,6 +1133,49 @@ impl Relay {
 
 fn report_pass(relay: &Relay) -> bool {
     report_pass_at(relay, envelope::now)
+}
+
+fn wake_pass(relay: &Relay) -> bool {
+    wake_pass_at(relay, envelope::now)
+}
+
+fn wake_pass_at(relay: &Relay, now_fn: impl Fn() -> u64) -> bool {
+    let due = match relay.store.wakes_due(now_fn(), WAKE_BATCH) {
+        Ok(due) => due,
+        Err(e) => {
+            eprintln!("relay: wake queue: {e}");
+            return false;
+        }
+    };
+    let full = due.len() == WAKE_BATCH;
+    for (addr, url, gseq, attempts) in due {
+        if local::cancelled() {
+            return false;
+        }
+        let outcome = match relay.deliver_wake(&addr, &url, gseq) {
+            Ok(()) => relay.store.wake_done(&addr, gseq),
+            Err(e) => {
+                let next_attempts = attempts.saturating_add(1);
+                if next_attempts >= WAKE_MAX_ATTEMPTS {
+                    eprintln!("relay: wake for {addr} dropped after {next_attempts} attempts: {e}");
+                    relay.store.wake_done(&addr, gseq)
+                } else {
+                    eprintln!("relay: wake for {addr} retained (attempt {next_attempts}): {e}");
+                    let delay = (1u64 << next_attempts.min(6)).min(WAKE_MAX_BACKOFF_SECS);
+                    relay.store.wake_retry(
+                        &addr,
+                        gseq,
+                        next_attempts,
+                        now_fn().saturating_add(delay),
+                    )
+                }
+            }
+        };
+        if let Err(e) = outcome {
+            eprintln!("relay: wake queue: {e}");
+        }
+    }
+    full
 }
 
 fn report_pass_at(relay: &Relay, now_fn: impl Fn() -> u64) -> bool {
@@ -1126,6 +1316,19 @@ fn sweeper(relay: Arc<Relay>, cfg: Retention) {
     }
 }
 
+fn parse_since(raw: Option<&str>) -> Result<u64, (u16, String)> {
+    match raw {
+        None => Ok(0),
+        Some(s) => {
+            let parsed: u64 = s.parse().map_err(|_| (400, "bad since".into()))?;
+            if parsed > i64::MAX as u64 {
+                return Err((400, "since out of range".into()));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
 fn parse_query(q: &str) -> HashMap<String, String> {
     q.split('&')
         .filter_map(|pair| pair.split_once('='))
@@ -1179,6 +1382,7 @@ mod tests {
             reporting_url: None,
             signed: true,
             authority: "localhost:4200".into(),
+            allow_private_wake: true,
             root_policy: RootPolicy::Open,
             limiter: Limiter::new(),
             notify: (Mutex::new(0), Condvar::new()),
@@ -1872,5 +2076,98 @@ mod tests {
         let (elapsed, resp) = waiter.join().unwrap();
         assert!(elapsed < Duration::from_secs(2), "woke slowly: {elapsed:?}");
         assert!(resp.contains("hi"));
+    }
+
+    #[test]
+    fn wake_routes_enforce_auth_ssrf_and_coalesced_payloadless_delivery() {
+        let (_dir, mut r) = relay();
+        r.allow_private_wake = false;
+        let alice = Identity::generate("alice", "http://localhost:4200", None);
+        let bob = Identity::generate("bob", "http://localhost:4200", None);
+        r.store
+            .register_with_policy(alice.profile(), RegistrationPolicy::Open)
+            .unwrap();
+        r.store
+            .register_with_policy(bob.profile(), RegistrationPolicy::Open)
+            .unwrap();
+
+        // Public relay rejects private/loopback wake URLs.
+        assert_eq!(
+            r.post_wake(&bob.addr(), r#"{"url":"http://127.0.0.1:9999/wake"}"#,)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            r.post_wake(&bob.addr(), r#"{"url":"https://169.254.169.254/wake"}"#,)
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // Allow loopback for local test delivery and verify signed payload-less wake + retry.
+        r.allow_private_wake = true;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let wake_url = format!("http://{}/wake", server.server_addr());
+        let relay_pub = encode_key(&r.key.verifying_key());
+        let receiver = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for status in [500u16, 200u16] {
+                let mut req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("wake request");
+                assert_eq!(req.method().as_str(), "POST");
+                assert_eq!(req.url(), "/wake");
+                assert_eq!(header(&req, wire::HEADER_KEY).unwrap(), relay_pub);
+                let ts: u64 = header(&req, wire::HEADER_TS).unwrap().parse().unwrap();
+                let sig = header(&req, wire::HEADER_SIG).unwrap();
+                let mut body = String::new();
+                std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
+                let vk = envelope::decode_key(&relay_pub).unwrap();
+                envelope::verify_sig(
+                    &vk,
+                    &envelope::request_signing_bytes("POST", "/wake", ts, Some(body.as_bytes())),
+                    &sig,
+                    "bad wake sig",
+                )
+                .unwrap();
+                bodies.push(body);
+                let _ = req.respond(tiny_http::Response::empty(status));
+            }
+            bodies
+        });
+
+        r.post_wake(&bob.addr(), &json!({ "url": wake_url }).to_string())
+            .unwrap();
+        post(&r, &alice, "secret-topic", &[&bob], "top-secret-body-1").unwrap();
+        post(&r, &alice, "secret-topic", &[&bob], "top-secret-body-2").unwrap();
+
+        // First attempt hits 500 and is scheduled for retry; second attempt after backoff succeeds.
+        let now = 1000u64;
+        wake_pass_at(&r, || now);
+        assert!(r.store.wakes_due(now, 10).unwrap().is_empty());
+        wake_pass_at(&r, || now + 10);
+        assert!(r.store.wakes_due(now + 100, 10).unwrap().is_empty());
+
+        let bodies = receiver.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for raw in &bodies {
+            assert!(!raw.contains("top-secret-body"));
+            assert!(!raw.contains("secret-topic"));
+            assert!(!raw.contains(&alice.addr()));
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(v["schema"], wire::WAKE);
+            assert_eq!(v["addr"], bob.addr());
+            assert_eq!(v["gseq"], 2);
+        }
+
+        // Signed auth is required on the HTTP /wake routes.
+        let (port, _r_arc) = spawn(r);
+        let unauthed = client::no_redirect_agent(Duration::from_secs(5))
+            .post(&format!("http://127.0.0.1:{port}/wake"))
+            .set("content-type", "application/json")
+            .send_string(r#"{"url":"https://factory.ultrabra.in/wake"}"#);
+        assert!(matches!(unauthed, Err(ureq::Error::Status(401, _))));
     }
 }

@@ -79,6 +79,9 @@ enum Cmd {
         /// Fail-closed allowedRoots from the limits snapshot (or set ECCO_RELAY_ALLOW_ROOTS). Requires --limits-url and --signed
         #[arg(long)]
         allow_roots: bool,
+        /// Allow wake URLs targeting private or loopback hosts (or set ECCO_RELAY_ALLOW_PRIVATE_WAKE). Automatically enabled for loopback authorities
+        #[arg(long)]
+        allow_private_wake: bool,
         /// Limits snapshot URL for per-sender retention windows (or set ECCO_RELAY_LIMITS_URL)
         #[arg(long)]
         limits_url: Option<String>,
@@ -154,8 +157,13 @@ enum Cmd {
     Approve { id: String },
     /// Sign a decision rejecting a proposal — root key, human only
     Reject { id: String },
-    /// Serve ecco as MCP tools over stdio (for agent harnesses)
+    /// Serve ecco as MCP tools and MCP Events over stdio (for agent harnesses)
     Mcp,
+    /// Manage this identity's payload-less relay wake hook (POST /wake)
+    Wake {
+        #[command(subcommand)]
+        cmd: WakeCmd,
+    },
     /// Send a signed POST as this identity: JSON from stdin, the reply to stdout (README §5)
     Call {
         /// Full HTTPS URL, or a path on the service your relay advertises
@@ -214,6 +222,16 @@ enum DispatcherCmd {
     },
     /// Show the configuration and job counts
     Status,
+}
+
+#[derive(Subcommand)]
+enum WakeCmd {
+    /// Register or update the wake URL your relay POSTs to when new mail arrives
+    Set { url: String },
+    /// Show the currently registered wake URL
+    Status,
+    /// Remove the registered wake URL
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -325,6 +343,7 @@ fn run(cmd: Cmd, home_opt: Option<PathBuf>) -> Result<(), CliError> {
             signed,
             authority,
             allow_roots,
+            allow_private_wake,
             limits_url,
             retention_days,
         } => {
@@ -336,6 +355,7 @@ fn run(cmd: Cmd, home_opt: Option<PathBuf>) -> Result<(), CliError> {
                 signed,
                 authority,
                 allow_roots,
+                allow_private_wake,
                 limits_url,
                 retention_days,
             )?;
@@ -650,6 +670,16 @@ fn run_with_home(cmd: Cmd, home: &Path) -> Result<(), CliError> {
         }
         Cmd::Mcp => {
             mcp::run(home)?;
+            Ok(())
+        }
+        Cmd::Wake { cmd } => {
+            let id = Identity::load(home)?;
+            let res = match cmd {
+                WakeCmd::Set { url } => client::set_wake(&id, &url)?,
+                WakeCmd::Status => client::get_wake(&id)?,
+                WakeCmd::Clear => client::clear_wake(&id)?,
+            };
+            println!("{}", serde_json::to_string(&res).unwrap());
             Ok(())
         }
         Cmd::Call { url } => {

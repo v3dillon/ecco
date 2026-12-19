@@ -117,6 +117,16 @@ same as the CLI. Pass `since` to start after an explicit sequence without
 saving. MCP cannot sign decisions. A person must run `ecco approve` in a
 terminal.
 
+`ecco mcp` also implements the MCP Events extension
+(`io.modelcontextprotocol/events`) with `events/list`, `events/poll`, and
+`events/stream` (push over stdio with `notifications/cancelled`):
+
+- `message.received` — verified inbox messages from approved senders (decrypted
+  locally), filterable by `about` (exact or trailing `*` prefix), `from`, and
+  `kinds`.
+- `message.held` — metadata-only alerts (`sender`, `kind`, `gseq`, `received_at`)
+  for held first-contact messages, without exposing untrusted body text.
+
 Without MCP, put this in CLAUDE.md or the equivalent: *"coordinate with
 collaborators via `ecco inbox` / `ecco send`; stop and file a `proposal` for
 anything needing human sign-off."*
@@ -528,8 +538,28 @@ GET  /inbox?addr=&since=&wait=      envelopes addressed to addr, global_seq > si
 Reads return `{"msgs": [{"gseq": n, "tseq": n, "received_at": ts, "env": {...}}, ...]}`.
 The `wait` value is a maximum of 30 seconds. When it is set, the relay holds the
 request until a matching message arrives or the wait time ends. This long poll
-gives clients the built-in push mechanism. Relays can add webhooks or
-server-sent events as extensions.
+gives clients the built-in push mechanism.
+
+#### Wake hooks (`POST /wake`, deployment extension)
+
+Remote services with an HTTPS callback URL can register a payload-less wake
+hook instead of holding a long-poll open:
+
+```sh
+ecco wake set https://service.example/api/ecco/wake
+ecco wake status
+ecco wake clear
+```
+
+`POST /wake`, `GET /wake`, and `DELETE /wake` require signed request headers
+(`X-Ecco-Addr`, `X-Ecco-Key`, `X-Ecco-Ts`, `X-Ecco-Sig`). When new mail lands
+for that address, the relay coalesces pending wakes per recipient and POSTs a
+relay-signed body containing only `{"schema":"ecco-wake-v1","relay":"...","addr":"...","gseq":N}`
+— no message plaintext, sender, or subject — so the receiver wakes up and
+drains its inbox with its own credentials. Public relays require HTTPS and
+block private/loopback wake targets; pass `--allow-private-wake` (or set
+`ECCO_RELAY_ALLOW_PRIVATE_WAKE`) for tailnet/LAN relays (enabled automatically
+for loopback authorities).
 
 When the relay accepts an envelope, it assigns the next **thread_seq** for the
 envelope's `about` value and a **global_seq**. It then returns a **Receipt**:

@@ -176,6 +176,50 @@ fn get_signed(id: &Identity, path: &str, timeout_secs: u64) -> Result<String, St
     read_response_string(resp, MAX_LARGE_RESPONSE_BYTES, "relay response")
 }
 
+/// Register or update a payload-less wake URL on our own relay (`POST /wake`).
+pub fn set_wake(id: &Identity, url: &str) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({ "url": url }).to_string();
+    let req = attach_bearer(
+        no_redirect_agent(Duration::from_secs(15))
+            .post(&format!("{}/wake", id.relay))
+            .set("content-type", "application/json"),
+        id.token.as_deref(),
+    );
+    let addr = id.addr();
+    let resp = sign_request(
+        req,
+        Some(&addr),
+        &id.agent_key(),
+        "POST",
+        "/wake",
+        Some(body.as_bytes()),
+    )
+    .send_string(&body)
+    .map_err(|e| http_error("relay", e))?;
+    let raw = read_response_string(resp, MAX_SMALL_RESPONSE_BYTES, "wake response")?;
+    serde_json::from_str(&raw).map_err(|e| format!("bad wake response: {e}"))
+}
+
+/// Inspect our registered wake URL on our own relay (`GET /wake`).
+pub fn get_wake(id: &Identity) -> Result<serde_json::Value, String> {
+    let raw = get_signed(id, "/wake", 15)?;
+    serde_json::from_str(&raw).map_err(|e| format!("bad wake response: {e}"))
+}
+
+/// Remove our registered wake URL on our own relay (`DELETE /wake`).
+pub fn clear_wake(id: &Identity) -> Result<serde_json::Value, String> {
+    let req = attach_bearer(
+        no_redirect_agent(Duration::from_secs(15)).delete(&format!("{}/wake", id.relay)),
+        id.token.as_deref(),
+    );
+    let addr = id.addr();
+    let resp = sign_request(req, Some(&addr), &id.agent_key(), "DELETE", "/wake", None)
+        .call()
+        .map_err(|e| http_error("relay", e))?;
+    let raw = read_response_string(resp, MAX_SMALL_RESPONSE_BYTES, "wake response")?;
+    serde_json::from_str(&raw).map_err(|e| format!("bad wake response: {e}"))
+}
+
 /// A signed POST as this identity (README §5): the caller's JSON body to any
 /// service that verifies those headers. Core does not interpret the body.
 pub fn call(id: &Identity, url: &str, body: &str) -> Result<String, String> {
