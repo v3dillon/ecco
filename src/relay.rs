@@ -1,109 +1,192 @@
 //! The relay: a dumb store-and-forward server. Verifies, stores, orders,
 //! serves. Storage is one SQLite file under --data (store::Store).
 
-use ed25519_dalek::{Signer, SigningKey, Verifier};
-use serde::Serialize;
+use ed25519_dalek::SigningKey;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::io::Read;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Condvar, Mutex,
+};
 use std::time::{Duration, Instant};
 
-use crate::envelope::{self, encode_key, Envelope};
-use crate::store::{Store, Stored, ThreadAccess};
+use crate::client;
+use crate::envelope::{self, encode_key, Envelope, Receipt, Stored};
+use crate::identity::Profile;
+use crate::local;
+use crate::store::{RegistrationPolicy, Store, StoreError, ThreadAccess};
+use crate::wire;
 
 const MAX_WAIT_SECS: u64 = 30;
-/// Retention pass cadence: refresh per-sender windows, then expire.
+const WORKER_THREADS: usize = 64;
+/// Reserve 16 worker threads for fast writes/reads so long-pollers cannot starve the relay.
+const MAX_LONG_POLLERS: usize = 48;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const POLL_STEP: Duration = Duration::from_millis(300);
+const PENDING_ALLOWLIST_RETRY: Duration = Duration::from_secs(5);
+const SHUTDOWN_POLL_STEP: Duration = Duration::from_millis(200);
 /// Abuse floors for a public relay; generous for legitimate agents.
 const MAX_BODY_BYTES: u64 = 64 * 1024;
+const MAX_RECIPIENTS: usize = 256;
+const MAX_LIMITER_BUCKETS: usize = 100_000;
 const MSGS_PER_MIN_PER_SENDER: u32 = 120;
+const MSGS_PER_MIN_PER_IP: u32 = 300;
+const READS_PER_MIN_PER_IP: u32 = 600;
 const REGISTRATIONS_PER_MIN_PER_IP: u32 = 10;
+const MAX_LIMITS_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REPORT_ACK_BYTES: usize = 64 * 1024;
 /// Reporting (deployment, not protocol): each stored envelope is POSTed once
 /// to the operator's `ECCO_REPORTING_URL`, signed by the relay key.
 const REPORT_BATCH: usize = 100;
 const REPORT_IDLE: Duration = Duration::from_secs(2);
 const REPORT_MAX_BACKOFF_SECS: u64 = 3600;
 
-#[derive(Serialize)]
-struct Receipt<'a> {
-    gseq: u64,
-    id: &'a str,
-    received_at: u64,
-    relay: &'a str,
-    sig: String,
-    tseq: u64,
-}
-
-#[derive(Serialize)]
-struct ReceiptSigningView<'a> {
-    gseq: u64,
-    id: &'a str,
-    received_at: u64,
-    relay: &'a str,
-    tseq: u64,
+struct LimiterState {
+    last_pruned: u64,
+    buckets: HashMap<String, (u64, u32)>,
 }
 
 /// Fixed-window rate limiter; coarse on purpose — an abuse floor, not QoS.
 struct Limiter {
-    buckets: Mutex<HashMap<String, (u64, u32)>>,
+    state: Mutex<LimiterState>,
 }
 
 impl Limiter {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(LimiterState {
+                last_pruned: 0,
+                buckets: HashMap::new(),
+            }),
+        }
+    }
+
     fn allow(&self, key: String, per_min: u32) -> bool {
         let window = envelope::now() / 60;
-        let mut b = self.buckets.lock().unwrap();
-        if b.len() > 100_000 {
-            b.retain(|_, (w, _)| *w == window);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.last_pruned != window && state.buckets.len() > MAX_LIMITER_BUCKETS / 2 {
+            state.buckets.retain(|_, (w, _)| *w == window);
+            state.last_pruned = window;
         }
-        let e = b.entry(key).or_insert((window, 0));
+        if !state.buckets.contains_key(&key) && state.buckets.len() >= MAX_LIMITER_BUCKETS {
+            return false;
+        }
+        let e = state.buckets.entry(key).or_insert((window, 0));
         if e.0 != window {
             *e = (window, 0);
         }
-        e.1 += 1;
+        e.1 = e.1.saturating_add(1);
         e.1 <= per_min
     }
 }
 
-pub struct Relay {
-    store: Store,
-    key: SigningKey,
-    token: Option<String>,
-    registration_token: Option<String>,
-    registration_url: Option<String>,
-    reporting_url: Option<String>,
-    signed: bool,
-    authority: String,
-    allow_roots: bool,
-    /// Last good `allowedRoots` from the limits snapshot. `None` means
-    /// never fetched (fail-closed while --allow-roots).
-    allowed_roots: Mutex<Option<HashSet<String>>>,
-    limiter: Limiter,
+struct ManagedRegistration {
+    token: String,
+    url: String,
+}
+
+enum AllowListState {
+    /// No valid snapshot fetched yet: registrar-approved roots pass while
+    /// everything else fails closed with 503.
+    Pending(HashSet<String>),
+    Active(HashSet<String>),
+}
+
+enum RootPolicy {
+    Open,
+    AllowList(Mutex<AllowListState>),
+}
+
+impl RootPolicy {
+    fn is_restricted(&self) -> bool {
+        matches!(self, RootPolicy::AllowList(_))
+    }
+
+    fn is_pending(&self) -> bool {
+        let RootPolicy::AllowList(lock) = self else {
+            return false;
+        };
+        matches!(
+            *lock.lock().unwrap_or_else(|e| e.into_inner()),
+            AllowListState::Pending(_)
+        )
+    }
+
+    fn check(&self, root: &str) -> Result<(), (u16, String)> {
+        let RootPolicy::AllowList(lock) = self else {
+            return Ok(());
+        };
+        match &*lock.lock().unwrap_or_else(|e| e.into_inner()) {
+            AllowListState::Pending(granted) if granted.contains(root) => Ok(()),
+            AllowListState::Pending(_) => Err((503, "allowlist not ready".into())),
+            AllowListState::Active(set) if set.contains(root) => Ok(()),
+            AllowListState::Active(_) => Err((403, "root is not a member of this relay".into())),
+        }
+    }
+
+    fn replace(&self, roots: HashSet<String>) {
+        if let RootPolicy::AllowList(lock) = self {
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = AllowListState::Active(roots);
+        }
+    }
+
+    fn grant_immediately(&self, root: String) {
+        if let RootPolicy::AllowList(lock) = self {
+            match &mut *lock.lock().unwrap_or_else(|e| e.into_inner()) {
+                AllowListState::Pending(set) | AllowListState::Active(set) => {
+                    set.insert(root);
+                }
+            }
+        }
+    }
+}
+
+struct LongPollSlot<'a>(&'a AtomicUsize);
+impl<'a> LongPollSlot<'a> {
+    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        while current < MAX_LONG_POLLERS {
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => current = next,
+            }
+        }
+        None
+    }
+}
+impl Drop for LongPollSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum PollTarget<'a> {
+    Thread(&'a str),
+    Inbox(&'a str),
 }
 
 /// Envelope expiry. Not protocol: a deployment choice for relays that
 /// sell retention windows. Both fields unset means the relay never expires
 /// anything (self-hosted default).
 #[derive(Clone, Default)]
-pub struct Retention {
-    /// A limits snapshot (`/api/limits.json` on the control plane). Its
-    /// `addresses[addr].retentionDays` set per-sender windows; its
-    /// `plans.guest.retentionDays` is the default for everyone else.
-    pub limits_url: Option<String>,
-    /// Default window in days for senders without an entry; 0 keeps
-    /// forever. Overrides the snapshot's guest value when both exist.
-    pub default_days: Option<u32>,
+struct Retention {
+    limits_url: Option<String>,
+    default_days: Option<u32>,
 }
 
 impl Retention {
-    pub fn enabled(&self) -> bool {
+    fn enabled(&self) -> bool {
         self.limits_url.is_some() || self.default_days.is_some()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
+pub struct RelayConfig {
     port: u16,
     data: PathBuf,
     token: Option<String>,
@@ -111,104 +194,284 @@ pub fn run(
     authority: String,
     allow_roots: bool,
     retention: Retention,
-) -> Result<(), String> {
-    if allow_roots && retention.limits_url.as_ref().is_none_or(|u| u.is_empty()) {
-        return Err("--allow-roots requires --limits-url or ECCO_RELAY_LIMITS_URL".into());
+    registration: Option<ManagedRegistration>,
+    reporting_url: Option<String>,
+}
+
+impl RelayConfig {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_env(
+        port: u16,
+        data: PathBuf,
+        token: Option<String>,
+        signed: bool,
+        authority: Option<String>,
+        allow_roots: bool,
+        limits_url: Option<String>,
+        retention_days: Option<u32>,
+    ) -> Result<Self, String> {
+        let token = token.or_else(|| std::env::var("ECCO_RELAY_TOKEN").ok());
+        if let Some(ref t) = token {
+            if t.trim().is_empty() {
+                return Err("ECCO_RELAY_TOKEN cannot be empty".into());
+            }
+        }
+        let signed = signed || std::env::var("ECCO_RELAY_SIGNED").is_ok();
+        let authority = authority
+            .or_else(|| std::env::var("ECCO_RELAY_AUTHORITY").ok())
+            .map(|s| wire::authority(&s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("localhost:{port}"));
+        let allow_roots = allow_roots || std::env::var("ECCO_RELAY_ALLOW_ROOTS").is_ok();
+        let limits_url = match limits_url.or_else(|| std::env::var("ECCO_RELAY_LIMITS_URL").ok()) {
+            Some(url) if !url.trim().is_empty() => Some(wire::validate_http_url(
+                &url,
+                wire::UrlScope::PathAllowed,
+                wire::SchemePolicy::HttpsOrLoopback,
+                "ECCO_RELAY_LIMITS_URL",
+            )?),
+            _ => None,
+        };
+        let retention = Retention {
+            limits_url,
+            default_days: match retention_days {
+                Some(d) => Some(d),
+                None => match std::env::var("ECCO_RELAY_RETENTION_DAYS") {
+                    Ok(v) => Some(v.trim().parse().map_err(|_| {
+                        format!("ECCO_RELAY_RETENTION_DAYS: '{v}' is not a day count")
+                    })?),
+                    Err(_) => None,
+                },
+            },
+        };
+        if allow_roots && retention.limits_url.is_none() {
+            return Err("--allow-roots requires --limits-url or ECCO_RELAY_LIMITS_URL".into());
+        }
+        if allow_roots && !signed {
+            return Err("--allow-roots requires --signed or ECCO_RELAY_SIGNED".into());
+        }
+        let registration = match (
+            std::env::var("ECCO_REGISTRATION_TOKEN").ok(),
+            std::env::var("ECCO_REGISTRATION_URL").ok(),
+        ) {
+            (Some(token), Some(url)) => {
+                if token.len() < 32 {
+                    return Err(
+                        "ECCO_REGISTRATION_TOKEN must contain at least 32 characters".into(),
+                    );
+                }
+                let url = wire::validate_http_url(
+                    &url,
+                    wire::UrlScope::OriginOnly,
+                    wire::SchemePolicy::HttpsOrLoopback,
+                    "ECCO_REGISTRATION_URL",
+                )?;
+                Some(ManagedRegistration { token, url })
+            }
+            (None, None) => None,
+            _ => {
+                return Err(
+                    "set both ECCO_REGISTRATION_TOKEN and ECCO_REGISTRATION_URL to enable account registration"
+                        .into(),
+                );
+            }
+        };
+        let reporting_url = match std::env::var("ECCO_REPORTING_URL") {
+            Ok(value) if !value.trim().is_empty() => Some(wire::validate_http_url(
+                &value,
+                wire::UrlScope::PathAllowed,
+                wire::SchemePolicy::HttpsOrLoopback,
+                "ECCO_REPORTING_URL",
+            )?),
+            _ => None,
+        };
+        Ok(Self {
+            port,
+            data,
+            token,
+            signed,
+            authority,
+            allow_roots,
+            retention,
+            registration,
+            reporting_url,
+        })
     }
-    if allow_roots && !signed {
-        return Err("--allow-roots requires --signed or ECCO_RELAY_SIGNED".into());
-    }
-    fs::create_dir_all(&data).map_err(|e| e.to_string())?;
+}
+
+struct Relay {
+    store: Store,
+    key: SigningKey,
+    token: Option<String>,
+    registration: Option<ManagedRegistration>,
+    reporting_url: Option<String>,
+    signed: bool,
+    authority: String,
+    root_policy: RootPolicy,
+    limiter: Limiter,
+    notify: (Mutex<u64>, Condvar),
+    long_pollers: AtomicUsize,
+}
+
+fn load_or_create_relay_key(data: &Path) -> Result<SigningKey, String> {
     let key_path = data.join("relay_key");
-    let key = match fs::read_to_string(&key_path) {
-        Ok(hex_secret) => {
-            let bytes: [u8; 32] = hex::decode(hex_secret.trim())
-                .map_err(|_| "corrupt relay_key")?
-                .try_into()
-                .map_err(|_| "corrupt relay_key")?;
-            SigningKey::from_bytes(&bytes)
-        }
-        Err(_) => {
+    match local::read_optional(&key_path, 1024)? {
+        Some(hex_secret) => envelope::decode_secret_key(&hex_secret, "relay_key"),
+        None => {
             let key = SigningKey::generate(&mut rand::rngs::OsRng);
-            fs::write(&key_path, hex::encode(key.to_bytes())).map_err(|e| e.to_string())?;
-            key
+            local::write(&key_path, hex::encode(key.to_bytes()).as_bytes())?;
+            Ok(key)
         }
+    }
+}
+
+fn sleep_until_cancelled(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !local::cancelled() && Instant::now() < deadline {
+        std::thread::sleep(
+            SHUTDOWN_POLL_STEP.min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
+pub fn run(cfg: RelayConfig) -> Result<(), String> {
+    local::install_signals();
+    let key = load_or_create_relay_key(&cfg.data)?;
+    let store = Store::open(&cfg.data)?;
+    let root_policy = if cfg.allow_roots {
+        RootPolicy::AllowList(Mutex::new(AllowListState::Pending(HashSet::new())))
+    } else {
+        RootPolicy::Open
     };
-    let store = Store::open(&data)?;
-    let registration_token = std::env::var("ECCO_REGISTRATION_TOKEN").ok();
-    let registration_url = std::env::var("ECCO_REGISTRATION_URL").ok();
-    if registration_token.is_some() != registration_url.is_some() {
-        return Err("set both ECCO_REGISTRATION_TOKEN and ECCO_REGISTRATION_URL to enable account registration".into());
-    }
-    if registration_token.as_ref().is_some_and(|t| t.len() < 32) {
-        return Err("ECCO_REGISTRATION_TOKEN must contain at least 32 characters".into());
-    }
+    let retention = cfg.retention;
     let relay = Arc::new(Relay {
         store,
         key,
-        token,
-        registration_token,
-        registration_url,
-        reporting_url: match std::env::var("ECCO_REPORTING_URL") {
-            Ok(value) if !value.trim().is_empty() => Some(reporting_url(&value)?),
-            _ => None,
-        },
-        signed,
-        authority,
-        allow_roots,
-        allowed_roots: Mutex::new(None),
-        limiter: Limiter {
-            buckets: Mutex::new(HashMap::new()),
-        },
+        token: cfg.token,
+        registration: cfg.registration,
+        reporting_url: cfg.reporting_url,
+        signed: cfg.signed,
+        authority: cfg.authority,
+        root_policy,
+        limiter: Limiter::new(),
+        notify: (Mutex::new(0), Condvar::new()),
+        long_pollers: AtomicUsize::new(0),
     });
-    let server = Arc::new(tiny_http::Server::http(("0.0.0.0", port)).map_err(|e| e.to_string())?);
+    let server =
+        Arc::new(tiny_http::Server::http(("0.0.0.0", cfg.port)).map_err(|e| e.to_string())?);
     eprintln!(
-        "ecco relay on port {port} · {} · authority {} · signed reads: {} · allow-roots: {} · retention: {} · key {}",
-        data.join("relay.db").display(),
+        "ecco relay on port {} · {} · authority {} · signed reads: {} · allow-roots: {} · retention: {} · key {}",
+        cfg.port,
+        Store::db_path(&cfg.data).display(),
         relay.authority,
         relay.signed,
-        relay.allow_roots,
+        relay.root_policy.is_restricted(),
         describe_retention(&retention),
         encode_key(&relay.key.verifying_key())
     );
-    if retention.enabled() || relay.allow_roots {
+
+    let mut background = Vec::new();
+    {
+        let server = server.clone();
         let relay = relay.clone();
-        std::thread::spawn(move || sweeper(relay, retention));
+        background.push(std::thread::spawn(move || {
+            while !local::cancelled() {
+                std::thread::sleep(SHUTDOWN_POLL_STEP);
+            }
+            relay.wake_pollers();
+            server.unblock();
+        }));
+    }
+    if retention.enabled() || relay.root_policy.is_restricted() {
+        let relay = relay.clone();
+        background.push(std::thread::spawn(move || sweeper(relay, retention)));
     }
     if relay.reporting_url.is_some() {
         let relay = relay.clone();
-        std::thread::spawn(move || loop {
-            if !report_pass(&relay, envelope::now()) {
-                std::thread::sleep(REPORT_IDLE);
+        background.push(std::thread::spawn(move || {
+            while !local::cancelled() {
+                if !report_pass(&relay) {
+                    sleep_until_cancelled(REPORT_IDLE);
+                }
             }
-        });
+        }));
     }
-    let mut workers = Vec::new();
-    for _ in 0..16 {
+    let mut workers = Vec::with_capacity(WORKER_THREADS);
+    for _ in 0..WORKER_THREADS {
         let server = server.clone();
         let relay = relay.clone();
         workers.push(std::thread::spawn(move || {
-            while let Ok(req) = server.recv() {
-                relay.handle(req);
+            while !local::cancelled() {
+                match server.recv() {
+                    Ok(req) => {
+                        if std::panic::catch_unwind(AssertUnwindSafe(|| relay.handle(req))).is_err()
+                        {
+                            eprintln!("relay: worker recovered from panic");
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }));
     }
     for w in workers {
         let _ = w.join();
     }
+    for b in background {
+        let _ = b.join();
+    }
+    relay.store.checkpoint();
     Ok(())
 }
 
+fn header(req: &tiny_http::Request, name: &str) -> Option<String> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
+        .map(|h| h.value.as_str().to_owned())
+}
+
+fn bearer_matches(authorization: Option<&str>, expected: &str) -> bool {
+    let supplied = authorization
+        .unwrap_or_default()
+        .strip_prefix("Bearer ")
+        .unwrap_or_default();
+    !supplied.is_empty() && blake3::hash(supplied.as_bytes()) == blake3::hash(expected.as_bytes())
+}
+
+fn store_err(err: StoreError) -> (u16, String) {
+    match err {
+        StoreError::Forbidden(m) => (403, m),
+        StoreError::Conflict(m) => (409, m),
+        StoreError::Internal(m) => (500, m),
+    }
+}
+
 impl Relay {
+    fn wake_pollers(&self) {
+        let (lock, cvar) = &self.notify;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+
     /// Deployment metadata: the registration service, if any, and the key
     /// this relay signs receipts and reports with, so a service can check
     /// that a report naming this authority came from it.
     fn well_known(&self) -> String {
         serde_json::json!({
-            "registration_url": self.registration_url,
+            "registration_url": self.registration.as_ref().map(|r| r.url.as_str()),
             "relay_key": encode_key(&self.key.verifying_key()),
         })
         .to_string()
+    }
+
+    fn registration_policy(&self) -> RegistrationPolicy {
+        if self.registration.is_some() {
+            RegistrationPolicy::Managed
+        } else {
+            RegistrationPolicy::Open
+        }
     }
 
     fn handle(&self, mut req: tiny_http::Request) {
@@ -218,22 +481,22 @@ impl Relay {
             None => (url.clone(), HashMap::new()),
         };
         let method = req.method().as_str().to_string();
+        let authorization = header(&req, "authorization");
+
         // Transport-level gate (README §5): deployment config, not protocol.
         // GET /addr/{name} stays public — profile documents are public by design.
         if let Some(expected) = &self.token {
             let public_profile =
                 method == "GET" && (path.starts_with("/addr/") || path == "/.well-known/ecco");
-            if !public_profile && path != "/registrations" && path != "/registrations/transfer" {
-                let authed = req.headers().iter().any(|h| {
-                    h.field.equiv("authorization")
-                        && h.value.as_str() == format!("Bearer {expected}")
-                });
-                if !authed {
-                    let resp = tiny_http::Response::from_string("missing or bad bearer token")
-                        .with_status_code(401);
-                    let _ = req.respond(resp);
-                    return;
-                }
+            let registrar_route = path == "/registrations" || path == "/registrations/transfer";
+            if !public_profile
+                && !registrar_route
+                && !bearer_matches(authorization.as_deref(), expected)
+            {
+                let resp = tiny_http::Response::from_string("missing or bad bearer token")
+                    .with_status_code(401);
+                let _ = req.respond(resp);
+                return;
             }
         }
         let ip = req
@@ -245,6 +508,15 @@ impl Relay {
         // a key of a registered identity; writes are already self-certifying.
         let mut reader: Option<String> = None;
         if self.signed && method == "GET" && (path == "/threads" || path == "/inbox") {
+            if !self
+                .limiter
+                .allow(format!("read:{ip}"), READS_PER_MIN_PER_IP)
+            {
+                let _ = req.respond(
+                    tiny_http::Response::from_string("read rate limit").with_status_code(429),
+                );
+                return;
+            }
             match self.verify_read(&req, &url) {
                 Ok(addr) => reader = Some(addr),
                 Err((code, e)) => {
@@ -254,45 +526,68 @@ impl Relay {
             }
         }
 
-        let authorization = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("authorization"))
-            .map(|h| h.value.as_str().to_owned());
-        let mut body = String::new();
-        let _ = std::io::Read::read_to_string(
-            &mut std::io::Read::take(req.as_reader(), MAX_BODY_BYTES + 1),
-            &mut body,
-        );
-
-        let result = if body.len() as u64 > MAX_BODY_BYTES {
-            Err((413, "body exceeds 64KB".into()))
-        } else {
-            match (method.as_str(), path.as_str()) {
-                ("POST", "/addr") => self.post_addr(&body, &ip),
-                ("POST", "/registrations") => {
-                    self.post_registration(&body, authorization.as_deref(), false)
-                }
-                ("POST", "/registrations/transfer") => {
-                    self.post_registration(&body, authorization.as_deref(), true)
-                }
-                ("POST", "/addr/transfer") => self.post_name_transfer(&body),
-                ("GET", "/.well-known/ecco") => Ok(self.well_known()),
-                ("GET", p) if p.starts_with("/addr/") => self.get_addr(&p["/addr/".len()..]),
-                ("POST", "/msgs") => self.post_msgs(&body),
-                ("GET", "/threads") => self
-                    .authorize_thread(reader.as_deref(), &query)
-                    .and_then(|_| self.poll(&query, true)),
-                ("GET", "/inbox") => {
-                    if reader.is_some() && query.get("addr") != reader.as_ref() {
-                        Err((403, "an inbox is readable only by its own address".into()))
-                    } else {
-                        self.poll(&query, false)
-                    }
-                }
-                _ => Err((404, "not found".into())),
+        let mut raw_body = Vec::new();
+        let body = match req
+            .as_reader()
+            .take(MAX_BODY_BYTES + 1)
+            .read_to_end(&mut raw_body)
+        {
+            Err(e) => Err((400, format!("could not read request body: {e}"))),
+            Ok(_) if raw_body.len() as u64 > MAX_BODY_BYTES => {
+                Err((413, "body exceeds 64KB".into()))
+            }
+            Ok(_) => {
+                String::from_utf8(raw_body).map_err(|_| (400, "request body must be UTF-8".into()))
             }
         };
+
+        let result = body.and_then(|body| match (method.as_str(), path.as_str()) {
+            ("POST", "/addr") => self.post_addr(&body, &ip),
+            ("POST", "/registrations") => self.post_reserve(&body, authorization.as_deref()),
+            ("POST", "/registrations/transfer") => {
+                self.post_transfer_registration(&body, authorization.as_deref())
+            }
+            ("POST", "/addr/transfer") => self.post_name_transfer(&body, &ip),
+            ("GET", "/.well-known/ecco") => Ok(self.well_known()),
+            ("GET", p) if p.starts_with("/addr/") => {
+                if !self
+                    .limiter
+                    .allow(format!("read:{ip}"), READS_PER_MIN_PER_IP)
+                {
+                    Err((429, "read rate limit".into()))
+                } else {
+                    self.get_addr(&p["/addr/".len()..])
+                }
+            }
+            ("POST", "/msgs") => {
+                if !self
+                    .limiter
+                    .allow(format!("msgs_ip:{ip}"), MSGS_PER_MIN_PER_IP)
+                {
+                    Err((429, "message rate limit".into()))
+                } else {
+                    self.post_msgs(&body)
+                }
+            }
+            ("GET", "/threads") => {
+                self.authorize_thread(reader.as_deref(), &query)
+                    .and_then(|_| {
+                        let about = query.get("about").ok_or((400, "about required".into()))?;
+                        self.poll(&query, PollTarget::Thread(about))
+                    })
+            }
+            ("GET", "/inbox") => {
+                if reader.is_some() && query.get("addr") != reader.as_ref() {
+                    Err((403, "an inbox is readable only by its own address".into()))
+                } else {
+                    query
+                        .get("addr")
+                        .ok_or((400, "addr required".into()))
+                        .and_then(|addr| self.poll(&query, PollTarget::Inbox(addr)))
+                }
+            }
+            _ => Err((404, "not found".into())),
+        });
 
         let response = match result {
             Ok(json) => tiny_http::Response::from_string(json).with_status_code(200),
@@ -304,15 +599,13 @@ impl Relay {
         let _ = req.respond(response);
     }
 
-    fn post_addr(&self, body: &str, ip: &str) -> Result<String, (u16, String)> {
-        if !self
-            .limiter
-            .allow(format!("addr:{ip}"), REGISTRATIONS_PER_MIN_PER_IP)
-        {
-            return Err((429, "registration rate limit".into()));
+    fn verify_profile_for_relay(&self, profile: &Profile) -> Result<(), (u16, String)> {
+        if !wire::valid_name(&profile.name) {
+            return Err((400, "invalid profile name".into()));
         }
-        let profile: crate::identity::Profile =
-            serde_json::from_str(body).map_err(|e| (400, format!("bad profile: {e}")))?;
+        if profile.v != wire::PROFILE_V {
+            return Err((400, "unsupported profile version".into()));
+        }
         profile.verify().map_err(|e| (400, e))?;
         for d in &profile.delegations {
             let name = self.name_on_this_relay(&d.addr).map_err(|e| (400, e))?;
@@ -323,106 +616,132 @@ impl Relay {
                 ));
             }
         }
-        self.allow_root(&profile.root)?;
+        Ok(())
+    }
+
+    fn verify_registrar(&self, authorization: Option<&str>) -> Result<(), (u16, String)> {
+        let managed = self
+            .registration
+            .as_ref()
+            .ok_or((404, "not found".into()))?;
+        if !bearer_matches(authorization, &managed.token) {
+            return Err((401, "missing or bad registrar credential".into()));
+        }
+        Ok(())
+    }
+
+    fn validate_registration_profile(
+        &self,
+        name: &str,
+        profile: &Profile,
+    ) -> Result<(), (u16, String)> {
+        if profile.name != name {
+            return Err((400, "profile does not match registration".into()));
+        }
+        self.verify_profile_for_relay(profile)
+    }
+
+    fn post_addr(&self, body: &str, ip: &str) -> Result<String, (u16, String)> {
+        if !self
+            .limiter
+            .allow(format!("addr:{ip}"), REGISTRATIONS_PER_MIN_PER_IP)
+        {
+            return Err((429, "registration rate limit".into()));
+        }
+        let profile: Profile =
+            serde_json::from_str(body).map_err(|e| (400, format!("bad profile: {e}")))?;
+        self.verify_profile_for_relay(&profile)?;
+        self.root_policy.check(&profile.root)?;
         self.store
-            .register_with_policy(profile, self.registration_token.is_some())?;
+            .register_with_policy(profile, self.registration_policy())
+            .map_err(store_err)?;
         Ok("{\"ok\":true}".into())
     }
 
-    fn post_registration(
+    fn post_reserve(
         &self,
         body: &str,
         authorization: Option<&str>,
-        transfer: bool,
     ) -> Result<String, (u16, String)> {
-        let expected = self
-            .registration_token
-            .as_ref()
-            .ok_or((404, "not found".into()))?;
-        let supplied = authorization
-            .unwrap_or_default()
-            .strip_prefix("Bearer ")
-            .unwrap_or_default();
-        if blake3::hash(supplied.as_bytes()) != blake3::hash(expected.as_bytes()) {
-            return Err((401, "missing or bad registrar credential".into()));
-        }
+        self.verify_registrar(authorization)?;
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Registration {
+        struct ReserveRequest {
             name: String,
             owner: String,
-            profile: Option<crate::identity::Profile>,
-            #[serde(rename = "fromOwner")]
-            from_owner: Option<String>,
-            root: Option<String>,
-            id: Option<String>,
+            profile: Option<Profile>,
         }
-        let request: Registration =
+        let req: ReserveRequest =
             serde_json::from_str(body).map_err(|_| (400, "invalid registration".into()))?;
-        if !crate::registration::valid_name(&request.name)
-            || request.owner.is_empty()
-            || request.owner.len() > 512
-        {
+        if !wire::valid_name(&req.name) || req.owner.is_empty() || req.owner.len() > 512 {
             return Err((400, "invalid name or owner".into()));
         }
-        if let Some(profile) = &request.profile {
-            profile.verify().map_err(|e| (400, e))?;
-            if profile.v != crate::wire::PROFILE_V || profile.name != request.name {
-                return Err((400, "profile does not match registration".into()));
-            }
-            for delegation in &profile.delegations {
-                if self
-                    .name_on_this_relay(&delegation.addr)
-                    .map_err(|e| (400, e))?
-                    != request.name
-                {
-                    return Err((400, "delegation does not match registration".into()));
-                }
-            }
+        if let Some(profile) = &req.profile {
+            self.validate_registration_profile(&req.name, profile)?;
         }
-        if transfer {
-            let from = request
-                .from_owner
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .ok_or((400, "missing transfer sender".into()))?;
-            let id = request
-                .id
-                .as_deref()
-                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or((400, "invalid transfer ID".into()))?;
-            let profile = request
-                .profile
-                .as_ref()
-                .ok_or((400, "missing recipient profile".into()))?;
-            self.store.transfer_registration(
-                &request.name,
-                from,
-                &request.owner,
-                request.root.as_deref(),
-                id,
-                profile,
-            )?;
-        } else {
-            self.store
-                .reserve(&request.name, &request.owner, request.profile.as_ref())?;
-        }
+        self.store
+            .reserve(&req.name, &req.owner, req.profile.as_ref())
+            .map_err(store_err)?;
         // A trusted registrar checked team membership. Make this approval usable
         // immediately; subsequent membership snapshots remain authoritative.
-        if self.allow_roots {
-            if let Some(profile) = &request.profile {
-                self.allowed_roots
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(HashSet::new)
-                    .insert(profile.root.clone());
-            }
+        if let Some(profile) = req.profile {
+            self.root_policy.grant_immediately(profile.root);
         }
         Ok("{\"ok\":true}".into())
     }
 
-    fn post_name_transfer(&self, body: &str) -> Result<String, (u16, String)> {
-        if self.registration_token.is_some() {
+    fn post_transfer_registration(
+        &self,
+        body: &str,
+        authorization: Option<&str>,
+    ) -> Result<String, (u16, String)> {
+        self.verify_registrar(authorization)?;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TransferRegistrationRequest {
+            name: String,
+            #[serde(rename = "fromOwner")]
+            from_owner: String,
+            owner: String,
+            root: Option<String>,
+            id: String,
+            profile: Profile,
+        }
+        let req: TransferRegistrationRequest =
+            serde_json::from_str(body).map_err(|_| (400, "invalid registration".into()))?;
+        if !wire::valid_name(&req.name)
+            || req.owner.is_empty()
+            || req.owner.len() > 512
+            || req.from_owner.is_empty()
+        {
+            return Err((400, "invalid name or owner".into()));
+        }
+        if !wire::is_hex_id_32(&req.id) {
+            return Err((400, "invalid transfer ID".into()));
+        }
+        self.validate_registration_profile(&req.name, &req.profile)?;
+        self.store
+            .transfer_registration(
+                &req.name,
+                &req.from_owner,
+                &req.owner,
+                req.root.as_deref(),
+                &req.id,
+                &req.profile,
+            )
+            .map_err(store_err)?;
+        self.root_policy.grant_immediately(req.profile.root);
+        Ok("{\"ok\":true}".into())
+    }
+
+    fn post_name_transfer(&self, body: &str, ip: &str) -> Result<String, (u16, String)> {
+        if !self
+            .limiter
+            .allow(format!("addr:{ip}"), REGISTRATIONS_PER_MIN_PER_IP)
+        {
+            return Err((429, "registration rate limit".into()));
+        }
+        if self.registration.is_some() {
             return Err((
                 403,
                 "transfer this name through its registration service".into(),
@@ -438,39 +757,41 @@ impl Relay {
         }
         let t: Transfer =
             serde_json::from_str(body).map_err(|_| (400, "invalid name transfer".into()))?;
-        if !crate::registration::valid_name(&t.name)
-            || t.ts.abs_diff(envelope::now()) > 300
+        let now = envelope::now();
+        if !wire::valid_name(&t.name)
+            || t.ts.abs_diff(now) > wire::TIMESTAMP_WINDOW_SECS
             || t.root == t.to
         {
             return Err((400, "invalid or expired name transfer".into()));
         }
         let key = envelope::decode_key(&t.root).map_err(|e| (400, e))?;
         envelope::decode_key(&t.to).map_err(|e| (400, e))?;
-        let signature: [u8; 64] = envelope::decode_prefixed(&t.sig, "ed25519:")
-            .map_err(|e| (400, e))?
-            .try_into()
-            .map_err(|_| (400, "invalid transfer signature".into()))?;
-        let message = format!(
-            "{}\n{}@{}\n{}\n{}",
-            crate::wire::TRANSFER,
-            t.name,
-            self.authority,
-            t.to,
-            t.ts
-        );
-        key.verify(
+        let addr = format!("{}@{}", t.name, self.authority);
+        let message = wire::transfer_signing_message(&addr, &t.to, t.ts);
+        envelope::verify_sig(
+            &key,
             message.as_bytes(),
-            &ed25519_dalek::Signature::from_bytes(&signature),
+            &t.sig,
+            "invalid transfer signature",
         )
-        .map_err(|_| (403, "invalid transfer signature".into()))?;
+        .map_err(|e| (403, e))?;
         self.store
-            .offer_name_transfer(&t.name, &t.root, &t.to, &t.sig, t.ts + 300)?;
+            .offer_name_transfer(
+                &t.name,
+                &t.root,
+                &t.to,
+                &t.sig,
+                now,
+                t.ts + wire::TIMESTAMP_WINDOW_SECS,
+            )
+            .map_err(store_err)?;
         Ok("{\"ok\":true}".into())
     }
 
     fn get_addr(&self, name: &str) -> Result<String, (u16, String)> {
         self.store
-            .profile(name)?
+            .profile(name)
+            .map_err(store_err)?
             .map(|p| serde_json::to_string(&p).unwrap())
             .ok_or((404, format!("no profile for '{name}'")))
     }
@@ -478,28 +799,35 @@ impl Relay {
     fn post_msgs(&self, body: &str) -> Result<String, (u16, String)> {
         let env: Envelope =
             serde_json::from_str(body).map_err(|e| (400, format!("bad envelope: {e}")))?;
+        if env.to.len() > MAX_RECIPIENTS {
+            return Err((400, format!("too many recipients (max {MAX_RECIPIENTS})")));
+        }
         env.verify().map_err(|e| (400, e))?;
+        let sender_name = self.name_on_this_relay(&env.from).map_err(|e| (400, e))?;
+        let now = envelope::now();
+        let profile = self
+            .store
+            .profile(sender_name)
+            .map_err(store_err)?
+            .ok_or((400, format!("unknown sender '{}'", env.from)))?;
         if !self
             .limiter
             .allow(format!("msgs:{}", env.from), MSGS_PER_MIN_PER_SENDER)
         {
             return Err((429, "message rate limit".into()));
         }
-        let sender_name = self.name_on_this_relay(&env.from).map_err(|e| (400, e))?;
-        let now = envelope::now();
-        let profile = self
-            .store
-            .profile(sender_name)?
-            .ok_or((400, format!("unknown sender '{}'", env.from)))?;
         profile
-            .authorizes(&env.key, &env.kind, now)
+            .authorizes(&env.key, env.kind, now)
             .map_err(|e| (403, e))?;
-        self.allow_root(&profile.root)?;
+        self.root_policy.check(&profile.root)?;
         // Closed threads: an existing anchor accepts posts from its
         // participants only. Anyone may start an empty anchor, and being
-        // addressed is how you join. A stranger reusing your anchor gets
-        // this error, never your thread.
-        if let ThreadAccess::NotParticipant = self.store.access(&env.about, &env.from)? {
+        // addressed is how you join.
+        if let ThreadAccess::NotParticipant = self
+            .store
+            .access(&env.about, &env.from)
+            .map_err(store_err)?
+        {
             return Err((
                 403,
                 format!(
@@ -508,128 +836,86 @@ impl Relay {
                 ),
             ));
         }
-        let stored = self.store.append(env, now, self.reporting_url.is_some())?;
-
-        let relay_key = encode_key(&self.key.verifying_key());
-        let signing = serde_json::to_vec(&ReceiptSigningView {
-            gseq: stored.gseq,
-            id: &stored.env.id,
-            received_at: stored.received_at,
-            relay: &relay_key,
-            tseq: stored.tseq,
-        })
-        .unwrap();
-        let sig = self.key.sign(&signing);
-        let receipt = Receipt {
-            gseq: stored.gseq,
-            id: &stored.env.id,
-            received_at: stored.received_at,
-            relay: &relay_key,
-            sig: envelope::encode_sig(&sig),
-            tseq: stored.tseq,
-        };
+        let stored = self
+            .store
+            .append(env, now, self.reporting_url.is_some())
+            .map_err(store_err)?;
+        self.wake_pollers();
+        let receipt = Receipt::sign(&stored, &self.key);
         Ok(serde_json::to_string(&receipt).unwrap())
     }
 
     /// One signed POST of a stored envelope. The endpoint acknowledges by
     /// echoing the body digest; anything else keeps the envelope queued.
     fn report(&self, url: &str, stored: &Stored) -> Result<(), String> {
-        let path = url::Url::parse(url).map_err(|e| e.to_string())?;
+        let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
         let body = serde_json::json!({
-            "schema": crate::wire::ACTIVITY,
+            "schema": wire::ACTIVITY,
             "relay": self.authority,
             "msg": stored,
         })
         .to_string();
-        let ts = envelope::now();
-        let sig = self.key.sign(&crate::identity::request_signing_bytes(
-            "POST",
-            path.path(),
-            ts,
-            Some(body.as_bytes()),
-        ));
-        let response = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(10))
-            .build()
+        let req = client::no_redirect_agent(Duration::from_secs(10))
             .post(url)
-            .set("content-type", "application/json")
-            .set("x-ecco-key", &encode_key(&self.key.verifying_key()))
-            .set("x-ecco-ts", &ts.to_string())
-            .set("x-ecco-sig", &envelope::encode_sig(&sig))
-            .send_string(&body)
-            .map_err(|e| e.to_string())?;
-        let ack: serde_json::Value =
-            serde_json::from_reader(response.into_reader()).map_err(|e| e.to_string())?;
-        if ack["accepted"].as_str() != Some(&crate::identity::body_digest(body.as_bytes())) {
+            .set("content-type", "application/json");
+        let response = client::sign_request(
+            req,
+            None,
+            &self.key,
+            "POST",
+            parsed.path(),
+            Some(body.as_bytes()),
+        )
+        .send_string(&body)
+        .map_err(|e| e.to_string())?;
+        let raw = client::read_response_string(response, MAX_REPORT_ACK_BYTES, "report ack")?;
+        let ack: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if ack["accepted"].as_str() != Some(&envelope::digest(body.as_bytes())) {
             return Err("endpoint did not acknowledge the body digest".into());
         }
         Ok(())
     }
 
-    /// `name` from `name@authority` when the authority is this relay.
     fn name_on_this_relay<'a>(&self, addr: &'a str) -> Result<&'a str, String> {
-        let (name, auth) = addr
-            .split_once('@')
-            .ok_or_else(|| format!("'{addr}' is not name@authority"))?;
+        let (name, auth) = wire::parse_addr(addr)?;
         if auth != self.authority {
             return Err(format!("authority '{auth}' is not this relay"));
         }
         Ok(name)
     }
 
-    /// Membership from the last-good limits snapshot when --allow-roots.
-    fn allow_root(&self, root: &str) -> Result<(), (u16, String)> {
-        if !self.allow_roots {
-            return Ok(());
-        }
-        match &*self.allowed_roots.lock().unwrap() {
-            None => Err((503, "allowlist not ready".into())),
-            Some(set) if set.contains(root) => Ok(()),
-            Some(_) => Err((403, "root is not a member of this relay".into())),
-        }
-    }
-
-    /// auth-v0: validate the X-Ecco-* headers and return the authenticated addr.
     fn verify_read(
         &self,
         req: &tiny_http::Request,
         path_query: &str,
     ) -> Result<String, (u16, String)> {
-        let header = |name: &str| {
-            req.headers()
-                .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                .map(|h| h.value.as_str().to_string())
-        };
-        let addr = header("x-ecco-addr").ok_or((401, "missing x-ecco-addr".into()))?;
-        let key = header("x-ecco-key").ok_or((401, "missing x-ecco-key".into()))?;
-        let sig = header("x-ecco-sig").ok_or((401, "missing x-ecco-sig".into()))?;
-        let ts: u64 = header("x-ecco-ts")
+        let addr = header(req, wire::HEADER_ADDR).ok_or((401, "missing x-ecco-addr".into()))?;
+        let key = header(req, wire::HEADER_KEY).ok_or((401, "missing x-ecco-key".into()))?;
+        let sig = header(req, wire::HEADER_SIG).ok_or((401, "missing x-ecco-sig".into()))?;
+        let ts: u64 = header(req, wire::HEADER_TS)
             .ok_or((401, "missing x-ecco-ts".into()))?
             .parse()
             .map_err(|_| (401, "bad x-ecco-ts".into()))?;
         let now = envelope::now();
-        if now.abs_diff(ts) > 300 {
+        if now.abs_diff(ts) > wire::TIMESTAMP_WINDOW_SECS {
             return Err((401, "request timestamp outside the 300s window".into()));
         }
         let name = self.name_on_this_relay(&addr).map_err(|e| (401, e))?;
         let profile = self
             .store
-            .profile(name)?
+            .profile(name)
+            .map_err(store_err)?
             .ok_or((401, format!("unknown identity '{addr}'")))?;
         profile.authorizes_read(&key, now).map_err(|e| (401, e))?;
-        self.allow_root(&profile.root)?;
+        self.root_policy.check(&profile.root)?;
         let vk = envelope::decode_key(&key).map_err(|e| (401, e))?;
-        let sig_bytes: [u8; 64] = envelope::decode_prefixed(&sig, "ed25519:")
-            .map_err(|e| (401, e))?
-            .try_into()
-            .map_err(|_| (401, "bad signature length".into()))?;
-        vk.verify(
-            &crate::identity::request_signing_bytes("GET", path_query, ts, None),
-            &ed25519_dalek::Signature::from_bytes(&sig_bytes),
+        envelope::verify_sig(
+            &vk,
+            &envelope::request_signing_bytes("GET", path_query, ts, None),
+            &sig,
+            "bad request signature",
         )
-        .map_err(|_| (401, "bad request signature".into()))?;
+        .map_err(|e| (401, e))?;
         Ok(addr)
     }
 
@@ -644,80 +930,92 @@ impl Relay {
         let Some(about) = q.get("about") else {
             return Err((400, "about required".into()));
         };
-        match self.store.access(about, addr)? {
+        match self.store.access(about, addr).map_err(store_err)? {
             ThreadAccess::NotParticipant => Err((403, "not a participant in this thread".into())),
             _ => Ok(()),
         }
     }
 
-    /// Shared read path for /threads (by_thread=true) and /inbox, long-polling.
-    fn poll(&self, q: &HashMap<String, String>, by_thread: bool) -> Result<String, (u16, String)> {
-        let since: u64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
-        let wait: u64 = q
+    fn poll(
+        &self,
+        q: &HashMap<String, String>,
+        target: PollTarget<'_>,
+    ) -> Result<String, (u16, String)> {
+        let since: u64 = match q.get("since") {
+            None => 0,
+            Some(s) => {
+                let parsed: u64 = s.parse().map_err(|_| (400, "bad since".into()))?;
+                if parsed > i64::MAX as u64 {
+                    return Err((400, "since out of range".into()));
+                }
+                parsed
+            }
+        };
+        let requested_wait: u64 = q
             .get("wait")
             .and_then(|s| s.parse().ok())
             .unwrap_or(0)
             .min(MAX_WAIT_SECS);
+        let slot = (requested_wait > 0)
+            .then(|| LongPollSlot::try_acquire(&self.long_pollers))
+            .flatten();
+        let wait = if slot.is_some() { requested_wait } else { 0 };
         let deadline = Instant::now() + Duration::from_secs(wait);
+        let (lock, cvar) = &self.notify;
         loop {
-            let found: Vec<Stored> = if by_thread {
-                let about = q.get("about").ok_or((400, "about required".to_string()))?;
-                self.store.thread(about, since)?
-            } else {
-                let addr = q.get("addr").ok_or((400, "addr required".to_string()))?;
-                self.store.inbox(addr, since)?
-            };
-            if !found.is_empty() || Instant::now() >= deadline {
+            let observed = *lock.lock().unwrap_or_else(|e| e.into_inner());
+            let found: Vec<Stored> = match target {
+                PollTarget::Thread(about) => self.store.thread(about, since),
+                PollTarget::Inbox(addr) => self.store.inbox(addr, since),
+            }
+            .map_err(store_err)?;
+            if !found.is_empty() || local::cancelled() || Instant::now() >= deadline {
                 return Ok(format!(
                     "{{\"msgs\":{}}}",
                     serde_json::to_string(&found).unwrap()
                 ));
             }
-            std::thread::sleep(POLL_STEP);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == observed && !local::cancelled() {
+                let _ = cvar.wait_timeout(guard, remaining);
+            }
         }
     }
 }
 
-/// HTTPS, or loopback HTTP for development; no credentials, query, or fragment.
-fn reporting_url(value: &str) -> Result<String, String> {
-    let url = url::Url::parse(value).map_err(|_| "ECCO_REPORTING_URL is not a URL")?;
-    crate::registration::origin(&url.origin().ascii_serialization())?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("ECCO_REPORTING_URL cannot contain credentials, query, or fragment".into());
-    }
-    Ok(url.to_string())
+fn report_pass(relay: &Relay) -> bool {
+    report_pass_at(relay, envelope::now)
 }
 
-/// Deliver due envelopes oldest first. Returns whether a full batch was
-/// taken, so the caller polls again without sleeping. A failed delivery backs
-/// off per envelope: 2, 4, 8 ... seconds, capped at an hour.
-fn report_pass(relay: &Relay, now: u64) -> bool {
+fn report_pass_at(relay: &Relay, now_fn: impl Fn() -> u64) -> bool {
     let Some(url) = &relay.reporting_url else {
         return false;
     };
-    let due = match relay.store.reports_due(now, REPORT_BATCH) {
+    let due = match relay.store.reports_due(now_fn(), REPORT_BATCH) {
         Ok(due) => due,
-        Err((_, e)) => {
+        Err(e) => {
             eprintln!("relay: reporting queue: {e}");
             return false;
         }
     };
     let full = due.len() == REPORT_BATCH;
     for (stored, attempts) in due {
+        if local::cancelled() {
+            return false;
+        }
         let outcome = match relay.report(url, &stored) {
             Ok(()) => relay.store.report_done(stored.gseq),
             Err(e) => {
                 eprintln!("relay: report of {} retained: {e}", stored.env.id);
-                let attempts = attempts + 1;
+                let attempts = attempts.saturating_add(1);
                 let delay = (1u64 << attempts.min(12)).min(REPORT_MAX_BACKOFF_SECS);
-                relay.store.report_retry(stored.gseq, attempts, now + delay)
+                relay
+                    .store
+                    .report_retry(stored.gseq, attempts, now_fn().saturating_add(delay))
             }
         };
-        if let Err((_, e)) = outcome {
+        if let Err(e) = outcome {
             eprintln!("relay: reporting queue: {e}");
         }
     }
@@ -781,31 +1079,25 @@ fn parse_limits(v: &serde_json::Value) -> LimitWindows {
 }
 
 fn fetch_limits(url: &str) -> Result<LimitWindows, String> {
-    let raw = ureq::get(url)
-        .timeout(Duration::from_secs(15))
+    let resp = client::no_redirect_agent(Duration::from_secs(15))
+        .get(url)
         .call()
-        .map_err(|e| e.to_string())?
-        .into_string()
         .map_err(|e| e.to_string())?;
+    let raw = client::read_response_string(resp, MAX_LIMITS_RESPONSE_BYTES, "limits snapshot")?;
     let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     Ok(parse_limits(&v))
 }
 
-/// One pass: refresh the per-sender table from the snapshot (when
-/// configured), then expire. A failed fetch keeps the last known windows
-/// and still sweeps with the configured default, if any.
 fn retention_pass(relay: &Relay, cfg: &Retention) {
     let mut default_days = cfg.default_days;
     if let Some(url) = &cfg.limits_url {
         match fetch_limits(url) {
             Ok(w) => {
-                if let Err((_, e)) = relay.store.set_retention(&w.per_sender) {
+                if let Err(e) = relay.store.set_retention(&w.per_sender) {
                     eprintln!("relay: retention table update failed: {e}");
                 }
-                if relay.allow_roots {
-                    if let Some(roots) = w.allowed_roots {
-                        *relay.allowed_roots.lock().unwrap() = Some(roots.into_iter().collect());
-                    }
+                if let Some(roots) = w.allowed_roots {
+                    relay.root_policy.replace(roots.into_iter().collect());
                 }
                 if default_days.is_none() {
                     default_days = w.guest_days;
@@ -818,22 +1110,20 @@ fn retention_pass(relay: &Relay, cfg: &Retention) {
     match relay.store.sweep(envelope::now(), days) {
         Ok(0) => {}
         Ok(n) => eprintln!("relay: expired {n} envelope(s)"),
-        Err((_, e)) => eprintln!("relay: sweep failed: {e}"),
+        Err(e) => eprintln!("relay: sweep failed: {e}"),
     }
 }
 
 fn sweeper(relay: Arc<Relay>, cfg: Retention) {
-    loop {
+    while !local::cancelled() {
         retention_pass(&relay, &cfg);
-        std::thread::sleep(SWEEP_INTERVAL);
+        let interval = if relay.root_policy.is_pending() {
+            PENDING_ALLOWLIST_RETRY
+        } else {
+            SWEEP_INTERVAL
+        };
+        sleep_until_cancelled(interval);
     }
-}
-
-/// Admin entry: one retention pass against a store, no server.
-pub fn sweep_once(store: &Store, default_days: u32) -> Result<u64, String> {
-    store
-        .sweep(envelope::now(), default_days)
-        .map_err(|(_, e)| e)
 }
 
 fn parse_query(q: &str) -> HashMap<String, String> {
@@ -843,14 +1133,23 @@ fn parse_query(q: &str) -> HashMap<String, String> {
         .collect()
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn urldecode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -864,25 +1163,137 @@ fn urldecode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::envelope::Kind;
     use crate::identity::Identity;
+    use crate::local::TempDir;
+    use ed25519_dalek::Signer;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static N: AtomicUsize = AtomicUsize::new(0);
+    fn relay() -> (TempDir, Relay) {
+        let dir = TempDir::new("relay");
+        let r = Relay {
+            store: Store::open(&dir).unwrap(),
+            key: SigningKey::generate(&mut rand::rngs::OsRng),
+            token: None,
+            registration: None,
+            reporting_url: None,
+            signed: true,
+            authority: "localhost:4200".into(),
+            root_policy: RootPolicy::Open,
+            limiter: Limiter::new(),
+            notify: (Mutex::new(0), Condvar::new()),
+            long_pollers: AtomicUsize::new(0),
+        };
+        (dir, r)
+    }
+
+    fn post(
+        r: &Relay,
+        from: &Identity,
+        about: &str,
+        to: &[&Identity],
+        text: &str,
+    ) -> Result<String, (u16, String)> {
+        let env = Envelope::seal(
+            about.into(),
+            json!({ "text": text }),
+            from.addr(),
+            Kind::Note,
+            vec![],
+            to.iter().map(|i| i.addr()).collect(),
+            envelope::now(),
+            &from.agent_key(),
+        );
+        r.post_msgs(&serde_json::to_string(&env).unwrap())
+    }
+
+    fn spawn(r: Relay) -> (u16, Arc<Relay>) {
+        let relay = Arc::new(r);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let rel = relay.clone();
+        std::thread::spawn(move || {
+            while let Ok(req) = server.recv() {
+                rel.handle(req);
+            }
+        });
+        (port, relay)
+    }
+
+    fn signed_get(port: u16, path: &str, id: &Identity) -> u16 {
+        let req =
+            ureq::get(&format!("http://127.0.0.1:{port}{path}")).timeout(Duration::from_secs(2));
+        let addr = id.addr();
+        match client::sign_request(req, Some(&addr), &id.agent_key(), "GET", path, None).call() {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(_) => 0,
+        }
+    }
+
+    fn serve_snapshots(payloads: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/limits.json", server.server_addr());
+        let handle = std::thread::spawn(move || {
+            for payload in payloads {
+                let req = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .expect("limits request");
+                req.respond(tiny_http::Response::from_string(payload))
+                    .unwrap();
+            }
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn urldecode_handles_multibyte_utf8_after_percent_without_panicking() {
+        assert_eq!(urldecode("a%20b+c"), "a b c");
+        assert_eq!(urldecode("%aé"), "%aé");
+        assert_eq!(urldecode("%€"), "%€");
+        assert_eq!(urldecode("trailing%"), "trailing%");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn urldecode_never_panics_on_arbitrary_utf8(input in ".*") {
+            let _ = urldecode(&input);
+        }
+
+        #[test]
+        fn addr_relay_url_only_accepts_clean_origins_and_never_downgrades_remote_hosts(
+            name in "[a-z0-9-]{1,12}",
+            auth in ".*"
+        ) {
+            let addr = format!("{name}@{auth}");
+            if let Ok(url) = wire::addr_relay_url(&addr) {
+                let parsed = url::Url::parse(&url).unwrap();
+                proptest::prop_assert_eq!(parsed.path(), "/");
+                proptest::prop_assert!(parsed.query().is_none());
+                proptest::prop_assert!(parsed.fragment().is_none());
+                proptest::prop_assert!(parsed.username().is_empty());
+                if parsed.scheme() == "http" {
+                    let host = parsed.host_str().unwrap_or("");
+                    proptest::prop_assert!(matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn names_are_reserved_and_transfer_revokes_the_previous_key() {
-        let mut r = relay();
-        r.registration_token = Some("s".repeat(32));
+        let (_dir, mut r) = relay();
+        r.registration = Some(ManagedRegistration {
+            token: "s".repeat(32),
+            url: "https://dash.test".into(),
+        });
         let auth = format!("Bearer {}", "s".repeat(32));
         let alice = Identity::generate("alice", "http://localhost:4200", None);
         let replacement = Identity::generate("alice", "http://localhost:4200", None);
         let reserve = json!({"name":"alice", "owner":"first"}).to_string();
-        assert_eq!(
-            r.post_registration(&reserve, None, false).unwrap_err().0,
-            401
-        );
-        r.post_registration(&reserve, Some(&auth), false).unwrap();
+        assert_eq!(r.post_reserve(&reserve, None).unwrap_err().0, 401);
+        r.post_reserve(&reserve, Some(&auth)).unwrap();
         assert_eq!(
             r.post_addr(&serde_json::to_string(&alice.profile()).unwrap(), "a")
                 .unwrap_err()
@@ -890,19 +1301,17 @@ mod tests {
             403
         );
         assert_eq!(
-            r.post_registration(
+            r.post_reserve(
                 &json!({"name":"alice", "owner":"other"}).to_string(),
                 Some(&auth),
-                false
             )
             .unwrap_err()
             .0,
             409
         );
-        r.post_registration(
+        r.post_reserve(
             &json!({"name":"alice", "owner":"first", "profile":alice.profile()}).to_string(),
             Some(&auth),
-            false,
         )
         .unwrap();
         r.post_addr(&serde_json::to_string(&alice.profile()).unwrap(), "a")
@@ -913,9 +1322,19 @@ mod tests {
                 .0,
             403
         );
-        let transfer = json!({"name":"alice", "fromOwner":"first", "owner":"second", "root":alice.profile().root, "id":"a".repeat(32), "profile":replacement.profile()}).to_string();
-        r.post_registration(&transfer, Some(&auth), true).unwrap();
-        r.post_registration(&transfer, Some(&auth), true).unwrap();
+        let transfer = json!({
+            "name":"alice",
+            "fromOwner":"first",
+            "owner":"second",
+            "root":alice.profile().root,
+            "id":"a".repeat(32),
+            "profile":replacement.profile()
+        })
+        .to_string();
+        r.post_transfer_registration(&transfer, Some(&auth))
+            .unwrap();
+        r.post_transfer_registration(&transfer, Some(&auth))
+            .unwrap();
         assert_eq!(
             r.post_addr(&serde_json::to_string(&alice.profile()).unwrap(), "a")
                 .unwrap_err()
@@ -940,27 +1359,30 @@ mod tests {
 
     #[test]
     fn independent_relay_transfer_requires_the_old_root_and_new_root_acceptance() {
-        let r = relay();
+        let (_dir, r) = relay();
         let old = Identity::generate("alice", "http://localhost:4200", None);
         let new = Identity::generate("alice", "http://localhost:4200", None);
         let unrelated = Identity::generate("alice", "http://localhost:4200", None);
-        r.store.register(old.profile()).unwrap();
+        r.store
+            .register_with_policy(old.profile(), RegistrationPolicy::Open)
+            .unwrap();
         let ts = envelope::now();
-        let message = format!(
-            "{}\n{}\n{}\n{ts}",
-            crate::wire::TRANSFER,
-            old.addr(),
-            new.profile().root
-        );
-        let signature = format!(
-            "ed25519:{}",
-            hex::encode(old.root_key().sign(message.as_bytes()).to_bytes())
-        );
-        let transfer = json!({"name":"alice", "root":old.profile().root, "to":new.profile().root, "ts":ts, "sig":signature});
+        let message = wire::transfer_signing_message(&old.addr(), &new.profile().root, ts);
+        let signature = envelope::encode_sig(&old.root_key().sign(message.as_bytes()));
+        let transfer = json!({
+            "name":"alice",
+            "root":old.profile().root,
+            "to":new.profile().root,
+            "ts":ts,
+            "sig":signature
+        });
         let mut bad = transfer.clone();
         bad["to"] = json!(unrelated.profile().root);
-        assert_eq!(r.post_name_transfer(&bad.to_string()).unwrap_err().0, 403);
-        r.post_name_transfer(&transfer.to_string()).unwrap();
+        assert_eq!(
+            r.post_name_transfer(&bad.to_string(), "a").unwrap_err().0,
+            403
+        );
+        r.post_name_transfer(&transfer.to_string(), "a").unwrap();
         assert_eq!(
             r.store.profile("alice").unwrap().unwrap().root,
             old.profile().root
@@ -980,50 +1402,61 @@ mod tests {
             409
         );
         assert_eq!(
-            r.post_name_transfer(&transfer.to_string()).unwrap_err().0,
+            r.post_name_transfer(&transfer.to_string(), "a")
+                .unwrap_err()
+                .0,
             403
         );
     }
 
     #[test]
     fn transfer_proofs_cannot_replay_after_a_round_trip() {
-        let r = relay();
+        let (_dir, r) = relay();
         let a = Identity::generate("alice", "http://localhost:4200", None);
         let b = Identity::generate("alice", "http://localhost:4200", None);
-        r.store.register(a.profile()).unwrap();
+        let now = envelope::now();
+        r.store
+            .register_with_policy(a.profile(), RegistrationPolicy::Open)
+            .unwrap();
         r.store
             .offer_name_transfer(
                 "alice",
                 &a.profile().root,
                 &b.profile().root,
                 "proof-a",
-                envelope::now() + 300,
+                now,
+                now + 300,
             )
             .unwrap();
-        r.store.register(b.profile()).unwrap();
+        r.store
+            .register_with_policy(b.profile(), RegistrationPolicy::Open)
+            .unwrap();
         r.store
             .offer_name_transfer(
                 "alice",
                 &b.profile().root,
                 &a.profile().root,
                 "proof-b",
-                envelope::now() + 300,
+                now,
+                now + 300,
             )
             .unwrap();
-        r.store.register(a.profile()).unwrap();
-        assert_eq!(
+        r.store
+            .register_with_policy(a.profile(), RegistrationPolicy::Open)
+            .unwrap();
+        assert!(matches!(
             r.store
                 .offer_name_transfer(
                     "alice",
                     &a.profile().root,
                     &b.profile().root,
                     "proof-a",
-                    envelope::now() + 300
+                    now,
+                    now + 300
                 )
-                .unwrap_err()
-                .0,
-            409
-        );
+                .unwrap_err(),
+            StoreError::Conflict(_)
+        ));
         r.store.reserve("alice", "a", Some(&a.profile())).unwrap();
         r.store
             .transfer_registration(
@@ -1045,7 +1478,7 @@ mod tests {
                 &a.profile(),
             )
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             r.store
                 .transfer_registration(
                     "alice",
@@ -1055,19 +1488,14 @@ mod tests {
                     "first",
                     &b.profile()
                 )
-                .unwrap_err()
-                .0,
-            409
-        );
+                .unwrap_err(),
+            StoreError::Conflict(_)
+        ));
     }
 
     #[test]
     fn reservations_survive_restart_and_compete_atomically_across_connections() {
-        let dir = std::env::temp_dir().join(format!(
-            "ecco-reservation-race-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
+        let dir = TempDir::new("reservation-race");
         let first = Store::open(&dir).unwrap();
         let second = Store::open(&dir).unwrap();
         let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -1084,53 +1512,45 @@ mod tests {
         let b = b.join().unwrap();
         assert_ne!(a.is_ok(), b.is_ok());
         let reopened = Store::open(&dir).unwrap();
-        assert_eq!(
-            reopened.reserve("alice", "outsider", None).unwrap_err().0,
-            409
-        );
-        let intruder = Identity::generate("alice", "http://localhost:4200", None);
-        assert_eq!(reopened.register(intruder.profile()).unwrap_err().0, 403);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn relay() -> Relay {
-        let dir = std::env::temp_dir().join(format!(
-            "ecco-relay-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
+        assert!(matches!(
+            reopened.reserve("alice", "outsider", None).unwrap_err(),
+            StoreError::Conflict(_)
         ));
-        Relay {
-            store: Store::open(&dir).unwrap(),
-            key: SigningKey::generate(&mut rand::rngs::OsRng),
-            token: None,
-            registration_token: None,
-            registration_url: None,
-            reporting_url: None,
-            signed: true,
-            authority: "localhost:4200".into(),
-            allow_roots: false,
-            allowed_roots: Mutex::new(None),
-            limiter: Limiter {
-                buckets: Mutex::new(HashMap::new()),
-            },
-        }
+        let intruder = Identity::generate("alice", "http://localhost:4200", None);
+        assert!(matches!(
+            reopened
+                .register_with_policy(intruder.profile(), RegistrationPolicy::Open)
+                .unwrap_err(),
+            StoreError::Forbidden(_)
+        ));
     }
 
     #[test]
     fn stored_envelopes_are_reported_once_with_a_relay_signature_and_an_ack() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/collector", server.server_addr());
-        let mut r = relay();
-        r.reporting_url = Some(reporting_url(&url).unwrap());
+        let (_dir, mut r) = relay();
+        r.reporting_url = Some(
+            wire::validate_http_url(
+                &url,
+                wire::UrlScope::PathAllowed,
+                wire::SchemePolicy::HttpsOrLoopback,
+                "ECCO_REPORTING_URL",
+            )
+            .unwrap(),
+        );
         let relay_key = r.key.verifying_key();
-        // The service verifies reports against the key the relay publishes.
         let published: serde_json::Value = serde_json::from_str(&r.well_known()).unwrap();
         assert_eq!(published["relay_key"], encode_key(&relay_key));
         assert!(published["registration_url"].is_null());
         let alice = Identity::generate("alice", "http://localhost:4200", None);
         let bob = Identity::generate("bob", "http://localhost:4200", None);
-        r.store.register(alice.profile()).unwrap();
-        r.store.register(bob.profile()).unwrap();
+        r.store
+            .register_with_policy(alice.profile(), RegistrationPolicy::Open)
+            .unwrap();
+        r.store
+            .register_with_policy(bob.profile(), RegistrationPolicy::Open)
+            .unwrap();
         let collector = std::thread::spawn(move || {
             let mut seen = Vec::new();
             for reply in ["503", "wrong", "ack"] {
@@ -1138,36 +1558,29 @@ mod tests {
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
                     .expect("report");
-                let header = |name: &str| {
-                    request
-                        .headers()
-                        .iter()
-                        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-                        .map(|h| h.value.as_str().to_string())
-                        .unwrap()
-                };
                 assert_eq!(request.url(), "/collector");
-                assert_eq!(header("x-ecco-key"), encode_key(&relay_key));
-                let ts: u64 = header("x-ecco-ts").parse().unwrap();
-                let sig: [u8; 64] = envelope::decode_prefixed(&header("x-ecco-sig"), "ed25519:")
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
+                assert_eq!(
+                    header(&request, wire::HEADER_KEY).unwrap(),
+                    encode_key(&relay_key)
+                );
+                let ts: u64 = header(&request, wire::HEADER_TS).unwrap().parse().unwrap();
+                let sig = header(&request, wire::HEADER_SIG).unwrap();
                 let mut body = String::new();
                 std::io::Read::read_to_string(request.as_reader(), &mut body).unwrap();
-                relay_key
-                    .verify(
-                        &crate::identity::request_signing_bytes(
-                            "POST",
-                            "/collector",
-                            ts,
-                            Some(body.as_bytes()),
-                        ),
-                        &ed25519_dalek::Signature::from_bytes(&sig),
-                    )
-                    .unwrap();
+                envelope::verify_sig(
+                    &relay_key,
+                    &envelope::request_signing_bytes(
+                        "POST",
+                        "/collector",
+                        ts,
+                        Some(body.as_bytes()),
+                    ),
+                    &sig,
+                    "bad sig",
+                )
+                .unwrap();
                 let event: serde_json::Value = serde_json::from_str(&body).unwrap();
-                assert_eq!(event["schema"], crate::wire::ACTIVITY);
+                assert_eq!(event["schema"], wire::ACTIVITY);
                 assert_eq!(event["relay"], "localhost:4200");
                 seen.push(event["msg"]["env"]["id"].as_str().unwrap().to_string());
                 let (code, text) = match reply {
@@ -1175,8 +1588,7 @@ mod tests {
                     "wrong" => (200, json!({"accepted":"b3:wrong"}).to_string()),
                     _ => (
                         200,
-                        json!({"accepted": crate::identity::body_digest(body.as_bytes())})
-                            .to_string(),
+                        json!({"accepted": envelope::digest(body.as_bytes())}).to_string(),
                     ),
                 };
                 request
@@ -1193,7 +1605,7 @@ mod tests {
             "reported".into(),
             json!({"text":"hello"}),
             alice.addr(),
-            "note".into(),
+            Kind::Note,
             vec![],
             vec![bob.addr()],
             envelope::now(),
@@ -1201,66 +1613,32 @@ mod tests {
         );
         let body = serde_json::to_string(&env).unwrap();
         r.post_msgs(&body).unwrap();
-        r.post_msgs(&body).unwrap(); // idempotent resubmission: still one queued report
+        r.post_msgs(&body).unwrap();
         let id = env.id.clone();
-        assert_eq!(r.store.reports_due(envelope::now(), 10).unwrap().len(), 1);
         let now = envelope::now();
-        assert!(!report_pass(&r, now)); // 503: retained, backs off 2s
+        assert_eq!(r.store.reports_due(now, 10).unwrap().len(), 1);
+        assert!(!report_pass_at(&r, || now));
         assert!(r.store.reports_due(now, 10).unwrap().is_empty());
-        assert!(!report_pass(&r, now + 2)); // wrong digest: retained, backs off 4s
-        assert!(!report_pass(&r, now + 6)); // acknowledged
+        assert!(!report_pass_at(&r, || now + 2));
+        assert!(!report_pass_at(&r, || now + 6));
         assert!(r.store.reports_due(now + 3600, 10).unwrap().is_empty());
         assert_eq!(collector.join().unwrap(), vec![id.clone(), id.clone(), id]);
-        for bad in [
-            "http://remote.test/events",
-            "https://user:pw@service.test/events",
-            "https://service.test/events?token=x",
-            "https://service.test/events#f",
-            "not a url",
-        ] {
-            assert!(reporting_url(bad).is_err(), "{bad}");
-        }
-        assert_eq!(
-            reporting_url("https://service.test/events").unwrap(),
-            "https://service.test/events"
-        );
-    }
-
-    fn post(
-        r: &Relay,
-        from: &Identity,
-        about: &str,
-        to: &[&Identity],
-        text: &str,
-    ) -> Result<String, (u16, String)> {
-        let env = Envelope::seal(
-            about.into(),
-            json!({ "text": text }),
-            from.addr(),
-            "note".into(),
-            vec![],
-            to.iter().map(|i| i.addr()).collect(),
-            envelope::now(),
-            &from.agent_key(),
-        );
-        r.post_msgs(&serde_json::to_string(&env).unwrap())
     }
 
     #[test]
     fn existing_threads_accept_participants_only() {
-        let r = relay();
+        let (_dir, r) = relay();
         let alice = Identity::generate("alice", "http://localhost:4200", None);
         let bob = Identity::generate("bob", "http://localhost:4200", None);
         let mallory = Identity::generate("mallory", "http://localhost:4200", None);
         for id in [&alice, &bob, &mallory] {
-            r.store.register(id.profile()).unwrap();
+            r.store
+                .register_with_policy(id.profile(), RegistrationPolicy::Open)
+                .unwrap();
         }
         let pr = "gh:acme/app/pull/13";
-        // Anyone may start an empty anchor; alice addresses bob.
         post(&r, &alice, pr, &[&bob], "review requested").unwrap();
-        // Bob joined by being addressed.
         post(&r, &bob, pr, &[&alice], "on it").unwrap();
-        // Mallory reuses the anchor: refused, and still not a participant.
         let (code, msg) = post(&r, &mallory, pr, &[], "hi").unwrap_err();
         assert_eq!(code, 403);
         assert!(msg.contains("not part of"));
@@ -1268,56 +1646,32 @@ mod tests {
             r.store.access(pr, &mallory.addr()).unwrap(),
             ThreadAccess::NotParticipant
         ));
-        // Mallory can still start her own anchor.
         post(&r, &mallory, "gh:acme/app/pull/14", &[], "mine").unwrap();
-        // And joins PR 13 once a participant addresses her.
         post(&r, &alice, pr, &[&mallory], "join us").unwrap();
         post(&r, &mallory, pr, &[&alice], "thanks").unwrap();
         assert_eq!(r.store.thread(pr, 0).unwrap().len(), 4);
     }
 
-    fn spawn(r: Relay) -> (u16, std::sync::Arc<Relay>) {
-        let relay = std::sync::Arc::new(r);
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let port = server.server_addr().to_ip().unwrap().port();
-        let rel = relay.clone();
-        std::thread::spawn(move || {
-            while let Ok(req) = server.recv() {
-                rel.handle(req);
-            }
-        });
-        (port, relay)
-    }
-
-    fn signed_get(port: u16, path: &str, id: &Identity) -> u16 {
-        use ed25519_dalek::Signer;
-        let ts = envelope::now();
-        let sig = id.agent_key().sign(&crate::identity::request_signing_bytes(
-            "GET", path, ts, None,
-        ));
-        match ureq::get(&format!("http://127.0.0.1:{port}{path}"))
-            .timeout(Duration::from_secs(2))
-            .set("x-ecco-addr", &id.addr())
-            .set("x-ecco-key", &encode_key(&id.agent_key().verifying_key()))
-            .set("x-ecco-ts", &ts.to_string())
-            .set("x-ecco-sig", &envelope::encode_sig(&sig))
-            .call()
-        {
-            Ok(resp) => resp.status(),
-            Err(ureq::Error::Status(code, _)) => code,
-            Err(_) => 0,
-        }
-    }
-
     #[test]
-    fn authority_mismatch_is_rejected() {
-        let r = relay();
+    fn authority_mismatch_and_invalid_profile_names_are_rejected() {
+        let (_dir, r) = relay();
         assert_eq!(
             r.name_on_this_relay("alice@localhost:4200").unwrap(),
             "alice"
         );
         assert!(r.name_on_this_relay("alice@evil.example").is_err());
         assert!(r.name_on_this_relay("alice").is_err());
+
+        let bad_name = Identity::generate("BadName", "http://localhost:4200", None);
+        assert_eq!(
+            r.post_addr(
+                &serde_json::to_string(&bad_name.profile()).unwrap(),
+                "1.1.1.1"
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
 
         let foreign = Identity::generate("alice", "http://evil.example", None);
         let (code, msg) = r
@@ -1330,12 +1684,14 @@ mod tests {
         assert!(msg.contains("authority"));
 
         let alice = Identity::generate("alice", "http://localhost:4200", None);
-        r.store.register(alice.profile()).unwrap();
+        r.store
+            .register_with_policy(alice.profile(), RegistrationPolicy::Open)
+            .unwrap();
         let env = Envelope::seal(
             "gh:x".into(),
             json!({ "text": "x" }),
             "alice@evil.example".into(),
-            "note".into(),
+            Kind::Note,
             vec![],
             vec![],
             envelope::now(),
@@ -1350,11 +1706,13 @@ mod tests {
 
     #[test]
     fn get_addr_is_public_when_bearer_is_set() {
-        let mut r = relay();
+        let (_dir, mut r) = relay();
         r.token = Some("s3cret".into());
         r.signed = false;
         let alice = Identity::generate("alice", "http://localhost:4200", None);
-        r.store.register(alice.profile()).unwrap();
+        r.store
+            .register_with_policy(alice.profile(), RegistrationPolicy::Open)
+            .unwrap();
         let (port, _) = spawn(r);
         let base = format!("http://127.0.0.1:{port}");
         let got = ureq::get(&format!("{base}/addr/alice"))
@@ -1372,34 +1730,47 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_off_pending_empty_listed_kick() {
+    fn allowlist_lifecycle_keeps_pending_503_across_registrar_grants_until_first_snapshot() {
         let alice = Identity::generate("alice", "http://localhost:4200", None);
         let bob = Identity::generate("bob", "http://localhost:4200", None);
         let alice_body = serde_json::to_string(&alice.profile()).unwrap();
         let bob_body = serde_json::to_string(&bob.profile()).unwrap();
 
-        let r = relay();
+        let (url, server) = serve_snapshots(vec![
+            json!({ "allowedRoots": [alice.profile().root] }).to_string(),
+            json!({ "allowedRoots": ["not-a-root"] }).to_string(),
+            json!({ "allowedRoots": [] }).to_string(),
+        ]);
+        let cfg = Retention {
+            limits_url: Some(url),
+            default_days: None,
+        };
+
+        let (_dir, mut r) = relay();
+        r.root_policy = RootPolicy::AllowList(Mutex::new(AllowListState::Pending(HashSet::new())));
+
+        assert_eq!(r.post_addr(&alice_body, "1.1.1.1").unwrap_err().0, 503);
+
+        // Registrar grant before the first snapshot lets alice through while bob still sees 503.
+        r.root_policy.grant_immediately(alice.root_pub());
         r.post_addr(&alice_body, "1.1.1.1").unwrap();
-        post(&r, &alice, "gh:off", &[], "hi").unwrap();
+        assert_eq!(r.post_addr(&bob_body, "1.1.1.1").unwrap_err().0, 503);
 
-        let mut r = relay();
-        r.allow_roots = true;
-        let (code, _) = r.post_addr(&alice_body, "1.1.1.1").unwrap_err();
-        assert_eq!(code, 503);
-
-        *r.allowed_roots.lock().unwrap() = Some(HashSet::new());
-        let (code, _) = r.post_addr(&alice_body, "1.1.1.1").unwrap_err();
-        assert_eq!(code, 403);
-
-        *r.allowed_roots.lock().unwrap() = Some(HashSet::from([alice.profile().root]));
-        r.post_addr(&alice_body, "1.1.1.1").unwrap();
+        retention_pass(&r, &cfg);
         post(&r, &alice, "gh:listed", &[], "hi").unwrap();
-        let (code, _) = r.post_addr(&bob_body, "1.1.1.1").unwrap_err();
-        assert_eq!(code, 403);
+        assert_eq!(r.post_addr(&bob_body, "1.1.1.1").unwrap_err().0, 403);
 
-        *r.allowed_roots.lock().unwrap() = Some(HashSet::new());
-        let (code, _) = post(&r, &alice, "gh:listed", &[], "again").unwrap_err();
-        assert_eq!(code, 403);
+        retention_pass(&r, &cfg);
+        r.post_addr(&alice_body, "1.1.1.1").unwrap();
+
+        retention_pass(&r, &cfg);
+        assert_eq!(r.post_addr(&alice_body, "1.1.1.1").unwrap_err().0, 403);
+        assert_eq!(
+            post(&r, &alice, "gh:listed", &[], "again").unwrap_err().0,
+            403
+        );
+
+        server.join().unwrap();
     }
 
     fn root(n: u8) -> String {
@@ -1424,95 +1795,34 @@ mod tests {
         assert!(missing.allowed_roots.is_none());
         assert_eq!(missing.per_sender.len(), 1);
 
-        let not_array = parse_limits(&json!({ "allowedRoots": "ed25519:nope" }));
-        assert!(not_array.allowed_roots.is_none());
-
-        let bad_format = parse_limits(&json!({ "allowedRoots": ["ed25519:AA"] }));
-        assert!(bad_format.allowed_roots.is_none());
-
-        let uppercase = parse_limits(&json!({
-            "allowedRoots": [format!("ed25519:{}", "A".repeat(64))]
-        }));
-        assert!(uppercase.allowed_roots.is_none());
-
-        let mixed = parse_limits(&json!({ "allowedRoots": [root(1), "ed25519:zz"] }));
-        assert!(mixed.allowed_roots.is_none());
+        for malformed in [
+            json!({ "allowedRoots": "ed25519:nope" }),
+            json!({ "allowedRoots": ["ed25519:AA"] }),
+            json!({ "allowedRoots": [format!("ed25519:{}", "A".repeat(64))] }),
+            json!({ "allowedRoots": [root(1), "ed25519:zz"] }),
+        ] {
+            assert!(parse_limits(&malformed).allowed_roots.is_none());
+        }
 
         let empty = parse_limits(&json!({ "allowedRoots": [] }));
         assert_eq!(empty.allowed_roots, Some(vec![]));
     }
 
     #[test]
-    fn malformed_allowed_roots_keep_last_good_and_empty_locks() {
-        let alice = Identity::generate("alice", "http://localhost:4200", None);
-        let alice_body = serde_json::to_string(&alice.profile()).unwrap();
-        let mut r = relay();
-        r.allow_roots = true;
-        *r.allowed_roots.lock().unwrap() = Some(HashSet::from([alice.profile().root]));
-        let malformed = parse_limits(&json!({
-            "allowedRoots": ["not-a-root"],
-            "addresses": { "alice@x": { "retentionDays": 7 } }
-        }));
-        assert!(malformed.allowed_roots.is_none());
-        r.post_addr(&alice_body, "1.1.1.1").unwrap();
-
-        let locked = parse_limits(&json!({ "allowedRoots": [] }));
-        if let Some(roots) = locked.allowed_roots {
-            *r.allowed_roots.lock().unwrap() = Some(roots.into_iter().collect());
-        }
-        let (code, _) = r.post_addr(&alice_body, "1.1.1.1").unwrap_err();
-        assert_eq!(code, 403);
-    }
-
-    #[test]
-    fn allow_roots_requires_limits_url_before_listen() {
-        let dir = std::env::temp_dir().join(format!(
-            "ecco-relay-cfg-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let err = super::run(
-            1,
-            dir,
-            None,
-            false,
-            "localhost:1".into(),
-            true,
-            Retention::default(),
-        )
-        .unwrap_err();
-        assert!(err.contains("limits-url") || err.contains("LIMITS_URL"));
-    }
-
-    #[test]
-    fn allow_roots_requires_signed_reads_before_listen() {
-        let dir = std::env::temp_dir().join(format!(
-            "ecco-relay-signed-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let err = super::run(
-            1,
-            dir,
-            None,
-            false,
-            "localhost:1".into(),
-            true,
-            Retention {
-                limits_url: Some("https://example.invalid/limits.json".into()),
-                default_days: None,
-            },
-        )
-        .unwrap_err();
-        assert!(err.contains("--signed") || err.contains("ECCO_RELAY_SIGNED"));
-    }
-
-    #[test]
     fn allowlist_removal_blocks_signed_read() {
         let alice = Identity::generate("alice", "http://localhost:4200", None);
-        let mut r = relay();
-        r.allow_roots = true;
-        *r.allowed_roots.lock().unwrap() = Some(HashSet::from([alice.profile().root.clone()]));
+        let (url, server) = serve_snapshots(vec![
+            json!({ "allowedRoots": [alice.profile().root] }).to_string(),
+            json!({ "allowedRoots": [] }).to_string(),
+        ]);
+        let cfg = Retention {
+            limits_url: Some(url),
+            default_days: None,
+        };
+
+        let (_dir, mut r) = relay();
+        r.root_policy = RootPolicy::AllowList(Mutex::new(AllowListState::Pending(HashSet::new())));
+        retention_pass(&r, &cfg);
         r.post_addr(&serde_json::to_string(&alice.profile()).unwrap(), "1.1.1.1")
             .unwrap();
         post(&r, &alice, "gh:x", &[], "hi").unwrap();
@@ -1520,7 +1830,47 @@ mod tests {
 
         let path = "/threads?about=gh%3Ax&since=0&wait=0";
         assert_eq!(signed_get(port, path, &alice), 200);
-        *relay.allowed_roots.lock().unwrap() = Some(HashSet::new());
+        retention_pass(&relay, &cfg);
         assert_eq!(signed_get(port, path, &alice), 403);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn poll_rejects_out_of_range_since_and_wakes_immediately_on_post() {
+        let (_dir, r) = relay();
+        let alice = Identity::generate("alice", "http://localhost:4200", None);
+        let bob = Identity::generate("bob", "http://localhost:4200", None);
+        r.store
+            .register_with_policy(alice.profile(), RegistrationPolicy::Open)
+            .unwrap();
+        r.store
+            .register_with_policy(bob.profile(), RegistrationPolicy::Open)
+            .unwrap();
+
+        let bad_since = HashMap::from([
+            ("addr".into(), bob.addr()),
+            ("since".into(), u64::MAX.to_string()),
+        ]);
+        assert_eq!(
+            r.poll(&bad_since, PollTarget::Inbox(&bob.addr()))
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        let r = Arc::new(r);
+        let r_wait = r.clone();
+        let bob_addr = bob.addr();
+        let waiter = std::thread::spawn(move || {
+            let start = Instant::now();
+            let q = HashMap::from([("wait".into(), "5".into())]);
+            let resp = r_wait.poll(&q, PollTarget::Inbox(&bob_addr)).unwrap();
+            (start.elapsed(), resp)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        post(&r, &alice, "wake", &[&bob], "hi").unwrap();
+        let (elapsed, resp) = waiter.join().unwrap();
+        assert!(elapsed < Duration::from_secs(2), "woke slowly: {elapsed:?}");
+        assert!(resp.contains("hi"));
     }
 }

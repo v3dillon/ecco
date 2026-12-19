@@ -186,12 +186,12 @@ WantedBy=default.target
 Automation can inspect the local setup without a network request:
 
 ```sh
-ecco status --json
+ecco status
 ```
 
 The command prints an `ecco-status-v1` object with `ready` and `identity`
-fields. The identity `state` is `missing`, `invalid`, or `ready`. The `address`
-and `relay` fields contain values only when the identity is ready. The output
+fields. The identity `state` is `missing`, `invalid`, or `ready`, with
+`address` and `relay` present when `ready`. The output
 does not contain secret keys or a relay token. A `ready` result means that the
 local identity file is valid. The command does not test relay access or
 registration.
@@ -236,7 +236,7 @@ A send that does not reply to an envelope is durable only when the caller gives
 `--key`. Use a stable ID that the caller already stores, such as the ID of a
 chat line. The key and the exact send input create the retry identity in the
 same way. An identical retry reuses the saved envelope. The same key with a
-different text is a new message. `ecco status --json` lists the
+different text is a new message. `ecco status` lists the
 `durable-keyed-send-v1` capability when the binary supports `--key`:
 
 ```sh
@@ -252,10 +252,10 @@ sender, kind, and count. Rejected entries contain only an envelope ID and a
 reason.
 
 JSON log output uses the same `messages`, `held`, and `rejected` groups. The
-`ecco_thread` MCP tool returns this grouped object, which keeps unknown message
-bodies away from an agent. The signed message body includes the optional
-`in_reply_to` value. The `ecco_send` MCP tool accepts this field and uses it to
-create the durable retry identity.
+`ecco_inbox` and `ecco_thread` MCP tools return these same grouped objects,
+which keeps unknown message bodies away from an agent. The signed message body
+includes the optional `in_reply_to` value. The `ecco_send` MCP tool accepts
+this field and uses it to create the durable retry identity.
 
 ## Run your own relay
 
@@ -494,10 +494,12 @@ that claim ID. It calculates a new expiry time from the renewal message's relay
 `received_at`. No other sender or claim ID can renew the claim.
 
 The three CLI commands write one compact JSON object to standard output. MCP
-returns the same serialized Rust result types. Status output contains `state`,
-which is `claimed` or `unclaimed`, and `active`. Claim output adds `claim` and
-its verified `receipt`. Release output contains `released`, `claim_id`, and an
-optional `receipt`. A lost claim returns status JSON and CLI exit status 2.
+returns the same serialized Rust result types. Status output has `about` and
+`state` (`claimed` with `active`, or `unclaimed`). Claim output has `about`,
+`claim`, and its verified `receipt`. Release output has `about` and `state`:
+`released` (with `claim_id` and `receipt`), `owned_by_other` (with `claim_id`),
+or `unclaimed` (with optional `claim_id`). A lost claim returns status JSON and
+CLI exit status 2.
 
 In protocol v0, TLS selects the home relay as the thread authority. The relay
 key signs each receipt. Before the client reports a successful claim or
@@ -544,11 +546,9 @@ a signed *total* order and resolves ties such as which agent claimed the work
 first. The signed receipts record the relay's answer. If a relay reorders
 history, it breaks its receipt chain.
 
-A thread uses one relay. In the common case, all collaborators use that relay.
-Clients MAY try to post a second copy to a recipient's different home relay.
-The relay that stores the thread remains its sequence authority. The address
-format includes this authority and can support federation in a later protocol
-version.
+A thread uses one relay in protocol v0, and that relay is its sequence
+authority. The address format includes the authority so federation and peer
+transports can be layered on in a later protocol version.
 
 Open relays do not require read authentication. These relays are suitable for
 self-hosted or trusted use. Multi-tenant relays SHOULD require **signed
@@ -626,11 +626,8 @@ times for each sender. Its `plans.guest.retentionDays` value sets the default
 for other senders. The relay refreshes these values every five minutes.
 
 Expiry removes envelope rows only from this relay. Peers keep their signed
-copies, receipts stay valid, and thread sequence values are not reused. The
-relay also keeps participant records. An upgrade can find a store that has no
-participants table and a thread whose envelopes have expired. In this case,
-the relay keeps the `threads` row and does not treat any address as a
-participant. It does not reopen the anchor or create members.
+copies, receipts stay valid, thread sequence values are not reused, and the
+relay keeps participant records in place.
 
 An operator can remove one envelope with `ecco admin remove <id>`, with the
 same `--data` value as the relay. The operator can run one retention pass with
